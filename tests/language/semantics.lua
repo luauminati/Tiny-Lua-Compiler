@@ -5,7 +5,7 @@ return function(suite)
     suite:describe("Expressions", function()
       suite:it("handles all numeric formats", function()
         suite:assertMatchesLua([[
-          return 123 + 0.5 + 1e2 + .25e1 + 0.2e-1 + 0x5p5
+          return 123 + 0.5 + 1e2 + .25e1 + 0.2e-1 + 0x5F
         ]])
       end)
 

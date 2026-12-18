@@ -36,7 +36,18 @@ return function(suite)
       suite:assertEqual(0, string.byte(bytecode, 6))
       suite:assertEqual(1, string.byte(bytecode, 7))
       suite:assertEqual(4, string.byte(bytecode, 8))
-      suite:assertEqual(8, string.byte(bytecode, 9))
+
+      -- sizeof(size_t) must match the host's own bytecode (4 or 8 bytes).
+      if suite.CAN_LOAD_LUA51_BYTECODE then
+        local hostBytecode = string.dump(function() end)
+        suite:assertEqual(
+          string.byte(hostBytecode, 9),
+          string.byte(bytecode, 9)
+        )
+      else
+        suite:assertEqual(8, string.byte(bytecode, 9))
+      end
+
       suite:assertEqual(4, string.byte(bytecode, 10))
       suite:assertEqual(8, string.byte(bytecode, 11))
       suite:assertEqual(0, string.byte(bytecode, 12))
@@ -50,7 +61,7 @@ return function(suite)
     end)
 
     suite:itIf(
-      _VERSION == "Lua 5.1",
+      suite.CAN_LOAD_LUA51_BYTECODE,
       "loads emitted constants through the standard Lua loader",
       function()
         local bytecode = tlc.compile([[return 42, "ok", 3.5]])
@@ -65,7 +76,7 @@ return function(suite)
     )
 
     suite:itIf(
-      _VERSION == "Lua 5.1",
+      suite.CAN_LOAD_LUA51_BYTECODE,
       "preserves nested closures when loaded as bytecode",
       function()
         local bytecode = tlc.compile([[
@@ -89,7 +100,7 @@ return function(suite)
     )
 
     suite:itIf(
-      _VERSION == "Lua 5.1",
+      suite.CAN_LOAD_LUA51_BYTECODE,
       "preserves empty and multiline string constants",
       function()
         local bytecode = tlc.compile([=[return "", [[line1
@@ -105,7 +116,7 @@ line2]]]=])
     )
 
     suite:itIf(
-      _VERSION == "Lua 5.1",
+      suite.CAN_LOAD_LUA51_BYTECODE,
       "preserves method declarations and implicit self in loaded bytecode",
       function()
         local bytecode = tlc.compile([[

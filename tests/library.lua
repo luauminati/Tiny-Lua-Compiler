@@ -193,19 +193,50 @@ function Suite:it(name, func)
   table.insert(self.results, entry)
 end
 
+-- What the host Lua can do. Some tests need features that restricted
+-- environments (e.g., Luau, or sandboxes) don't have, so they check these
+-- with `Suite:itIf` and get skipped instead of failing.
+--
+-- We check for the features themselves instead of checking `_VERSION`,
+-- because `_VERSION` doesn't tell the whole story: LuaJIT reports itself as
+-- "Lua 5.1", but it can't load standard Lua 5.1 bytecode.
+local function canLoadLua51Bytecode()
+  local isDumped, bytecode = pcall(string.dump, function() end)
+  return isDumped and bytecode:sub(1, 5) == "\27Lua\81"
+end
+
+Suite.CAN_LOAD_LUA51_BYTECODE = canLoadLua51Bytecode()
+Suite.HAS_FULL_GC = pcall(collectgarbage, "collect")
+Suite.HAS_IO      = type(io) == "table" and type(io.open) == "function"
+
+-- The ways TLC can execute code. TLC's own VM works on every Lua version,
+-- but the bytecode TLC emits can only be loaded by Lua 5.1, so on 5.1 we
+-- test both.
+local RUNNERS = {
+  {
+    name = "TLC VM",
+    run = function(code)
+      return tlc.run(code)
+    end,
+  },
+}
+
+if Suite.CAN_LOAD_LUA51_BYTECODE then
+  table.insert(RUNNERS, 1, {
+    name = "TLC bytecode",
+    run = function(code)
+      local func, err = loadstring(tlc.compile(code))
+      if not func then
+        error(err, 0)
+      end
+      return func()
+    end,
+  })
+end
+
+-- Runs the code with the first available runner (TLC's bytecode on Lua 5.1).
 function Suite:compileAndRun(code)
-  if _VERSION == "Lua 5.1" then
-    -- TODO: When running on Lua 5.1, we probably should run it both in the VM
-    -- and through `loadstring`.
-
-    local func, err = loadstring(tlc.compile(code))
-    if not func then
-      error(err, 0)
-    end
-    return func()
-  end
-
-  return tlc.run(code)
+  return RUNNERS[1].run(code)
 end
 
 function Suite:assertEqual(expected, actual, message)
@@ -282,6 +313,8 @@ function Suite:assertError(func, pattern, message)
   return err
 end
 
+-- Runs the code with standard Lua and with every TLC runner, and checks that
+-- they all return the same values.
 function Suite:assertMatchesLua(code)
   local expected = captureExecution(function()
     local func, err = loadstring(code)
@@ -290,36 +323,52 @@ function Suite:assertMatchesLua(code)
     end
     return func()
   end)
-  local actual = captureExecution(function()
-    return self:compileAndRun(code)
-  end)
-
   local expectedOk = table.remove(expected, 1)
-  local actualOk = table.remove(actual, 1)
 
-  if expectedOk ~= actualOk then
-    local expectedStatus = expectedOk and "succeeded" or "failed"
-    local actualStatus = actualOk and "succeeded" or "failed"
-    error(
-      "Execution status mismatch: standard Lua "
-        .. expectedStatus
-        .. ", TLC "
-        .. actualStatus,
-      2
-    )
-  elseif not expectedOk then
-    local expectedError = expected[1] and expected[1].message or "<unknown>"
-    local actualError = actual[1] and actual[1].message or "<unknown>"
-    error(
-      "Both executions errored unexpectedly. Standard Lua: "
-        .. expectedError
-        .. " | TLC: "
-        .. actualError,
-      2
+  for _, runner in ipairs(RUNNERS) do
+    local actual = captureExecution(function()
+      return runner.run(code)
+    end)
+    local actualOk = table.remove(actual, 1)
+
+    if expectedOk ~= actualOk then
+      local expectedStatus = expectedOk and "succeeded" or "failed"
+      local actualStatus = actualOk and "succeeded" or "failed"
+      local actualError = (not actualOk and actual[1] and actual[1].message)
+        or ""
+      error(
+        "Execution status mismatch: standard Lua "
+          .. expectedStatus
+          .. ", "
+          .. runner.name
+          .. " "
+          .. actualStatus
+          .. " "
+          .. actualError,
+        2
+      )
+    elseif not expectedOk then
+      local expectedError = expected[1] and expected[1].message or "<unknown>"
+      local actualError = actual[1] and actual[1].message or "<unknown>"
+      error(
+        "Both executions errored unexpectedly. Standard Lua: "
+          .. expectedError
+          .. " | "
+          .. runner.name
+          .. ": "
+          .. actualError,
+        2
+      )
+    end
+
+    self:assertDeepEqual(
+      expected,
+      actual,
+      runner.name .. " returned different values"
     )
   end
 
-  return self:assertDeepEqual(expected, actual)
+  return true
 end
 
 function Suite:summary()

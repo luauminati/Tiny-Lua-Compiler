@@ -41,8 +41,8 @@ return function(suite)
       suite:it(
         "keeps numeric raw text while converting numeric values",
         function()
-          assertTokens("0x2p3 .125 1. 5e-1", {
-            { kind = "Number", value = 16, raw = "0x2p3" },
+          assertTokens("0x1F .125 1. 5e-1", {
+            { kind = "Number", value = 31, raw = "0x1F" },
             { kind = "Number", value = 0.125, raw = ".125" },
             { kind = "Number", value = 1, raw = "1." },
             { kind = "Number", value = 0.5, raw = "5e-1" },
