@@ -10,7 +10,7 @@
 --   It allows for dynamic compilation and execution of Lua code within a Lua
 --   environment without needing to rely on the `load` or `loadstring`
 --   functions.
---   It features a high-performance lexer, a complete parser, proper
+--   It features a tokenizer, a recursive descent parser with proper
 --   operator precedence, lexical scoping, a bytecode generator, and a
 --   register-based virtual machine.
 --
@@ -72,8 +72,29 @@ end
 -- or part of a longer operator like `>=`.
 --
 -- Instead of complex lookahead logic, we traverse this tree. If we can travel
--- deeper (e.g., from `>` to `=`), we continue. If we stop, we know we've
--- matched the longest valid operator.
+-- deeper (e.g., from `>` to `=`), we continue. When we can't go any further,
+-- the last node we passed that marks a complete operator is the longest
+-- valid match. Always taking the longest match is a rule nearly every lexer
+-- follows, and it's known as "maximal munch".
+--
+-- For example, the operators "=", "==", "~=", and ".." produce this trie
+-- (nodes marked with `*` are complete operators):
+--
+--   (root)
+--     |-- "="*
+--     |     `-- "="*      ("==")
+--     |-- "~"             ("~" alone is not an operator!)
+--     |     `-- "="*      ("~=")
+--     `-- "."
+--           `-- "."*      ("..")
+--
+-- NOTE: The official Lua lexer doesn't use a trie. It hardcodes these checks
+-- with a `switch` on the first character, followed by `if`s for the next one.
+-- With so few operators, that works just as well. We use a trie because it
+-- shows the general technique behind lexers: walk a state machine one
+-- character at a time, and remember the longest complete match. A trie is
+-- one of the simplest state machines, and lexer generators like `flex` build
+-- the same kind of structure automatically from a list of token patterns.
 local function createTrie(ops)
   local trie = {}
   for _, op in ipairs(ops) do
@@ -93,8 +114,10 @@ end
 -- is computationally expensive due to pattern matching overhead.
 --
 -- Since a byte can only have 256 possible values, we can pre-calculate
--- the result of the pattern match for every possible character (1-255).
--- This transforms a regex operation into a simple array lookup.
+-- the result of the pattern match for every possible character. We skip
+-- byte 0, as none of our patterns can match it anyway. This transforms a
+-- pattern match (Lua patterns are a simpler cousin of regular expressions)
+-- into a simple table lookup.
 local function createPatternLookup(pattern)
   local lookup = {}
   for code = 1, 255 do
@@ -126,12 +149,13 @@ end
 -- if-statement?"). Neither needs to worry about the other's concerns.
 
 -- In Lua, when you call string.sub with an index beyond the end of the string,
--- it returns an empty string. Storing it as a named constant makes the intent explicit.
+-- it returns an empty string. Storing it as a named constant makes the intent
+-- explicit.
 local END_OF_FILE = ""
 
 local TOKENIZER_CONFIG = {
-  DIGIT = createPatternLookup("%d"), -- 0-9
-  WHITESPACE = createPatternLookup("%s"), -- Whitespace (space, newline, etc.)
+  DIGIT            = createPatternLookup("%d"),    -- 0-9
+  WHITESPACE       = createPatternLookup("%s"),    -- Space, newline, etc.
   IDENTIFIER_START = createPatternLookup("[%a_]"), -- a-z, A-Z, underscore
 
   -- The main lookup table for single-character tokens that can never be part
@@ -164,10 +188,10 @@ local TOKENIZER_CONFIG = {
     ["="] = "Equals"
   },
 
-  -- This trie allows us to efficiently match operators of varying lengths
-  -- without hardcoding complex lookahead logic. When we encounter a character
-  -- that could start an operator, we traverse the trie to find the longest valid
-  -- match.
+  -- This trie allows us to match operators of varying lengths without
+  -- hardcoding lookahead logic for each of them. When we encounter a character
+  -- that could start an operator, we traverse the trie to find the longest
+  -- valid match. (See `createTrie` for how it works.)
   OPERATOR_TRIE = createTrie({
     "^",  "*",  "/",  "%",  "+", "-", "<", ">", "#",
     "<=", ">=", "==", "~=", ".."
@@ -182,10 +206,10 @@ local TOKENIZER_CONFIG = {
     ["\'"] = "\'"
   },
 
-  -- Words that look like identifiers but carry special grammatical meaning in Lua.
-  -- The tokenizer first consumes any word as a generic identifier, then performs
-  -- an O(1) lookup against this table. If the word is found here, its token type
-  -- is changed from "Identifier" to "Keyword".
+  -- Words that look like identifiers but carry special grammatical meaning in
+  -- Lua. The tokenizer first consumes any word as a generic identifier, then
+  -- performs an O(1) lookup against this table. If the word is found here, its
+  -- token type is changed from "Identifier" to "Keyword".
   KEYWORDS = createLookupTable({
     "and",      "break", "do",    "else",
     "elseif",   "end",   "false", "for",
@@ -205,6 +229,8 @@ function Tokenizer.new(code)
     "Tokenizer.new requires a string as input code. Got: " .. type(code)
   )
 
+  code = Tokenizer.normalizeNewlines(code)
+
   -- Create the instance table and set its metatable to `Tokenizer`.
   -- This grants the instance access to all methods defined in the Tokenizer
   -- class (like `consume`, `getNextToken`, `tokenize`, etc.) via prototypal
@@ -212,8 +238,29 @@ function Tokenizer.new(code)
   return setmetatable({
     code       = code,
     curChar    = code:sub(1, 1),
-    curCharPos = 1
+    curCharPos = 1,
+
+    -- Where the token that is currently being consumed starts. `tokenize`
+    -- uses it to work out which line each token is on.
+    tokenStartPos = 1
   }, Tokenizer)
+end
+
+-- Counts on which line the given character position is. We only need this
+-- for error messages and for the line numbers stored in tokens, so instead of
+-- updating a line counter every time we consume a newline (which would have to
+-- happen in many places), we simply count the newlines when we need them.
+function Tokenizer:getLineNumber(pos)
+  local textBefore      = self.code:sub(1, pos - 1)
+  local _, newlineCount = string.gsub(textBefore, "\n", "")
+  return newlineCount + 1
+end
+
+-- Throws a tokenizer error that points to the line the error happened on.
+-- Level 0 tells `error` not to prepend TLC's own file name and line number.
+function Tokenizer:error(message)
+  local line = self:getLineNumber(self.curCharPos)
+  error(string.format("[line %d] %s", line, message), 0)
 end
 
 --// Character Navigation //--
@@ -251,20 +298,43 @@ function Tokenizer:setCurrentPosition(pos)
   self.curChar    = self.code:sub(pos, pos)
 end
 
---// Multi-Character Checkers //--
+--// Utils //--
 
--- Checks if the current character and the next character form the
--- prefix of a hexadecimal number (0x or 0X).
-function Tokenizer:isHexadecimalNumberPrefix()
-  if self.curChar == "0" then
-    local nextChar = self:lookAhead(1)
-    return nextChar == "x" or nextChar == "X"
+-- Lua accepts all common newline styles: "\n" (Unix), "\r\n" (Windows),
+-- "\r" (old Mac OS) and even "\n\r". This function converts all of them to a
+-- plain "\n", so the rest of the tokenizer doesn't have to care about them.
+--
+-- It follows the same rule as the official lexer: reading from left to right,
+-- a newline character followed by a *different* newline character forms a
+-- single newline, so "\r\n" is one newline, while "\n\n" is two.
+-- https://www.lua.org/source/5.1/llex.c.html#inclinenumber
+function Tokenizer.normalizeNewlines(text)
+  -- Most code only uses "\n" newlines, so there's nothing to convert.
+  if not string.find(text, "\r", 1, true) then
+    return text
   end
 
-  return false
-end
+  local parts, partCount = {}, 0
+  local pos = 1
+  while true do
+    local newlinePos = string.find(text, "[\r\n]", pos)
+    if not newlinePos then break end
 
---// Utils //--
+    partCount = partCount + 1
+    parts[partCount] = text:sub(pos, newlinePos - 1) .. "\n"
+    pos = newlinePos + 1
+
+    -- Is it a two-character newline ("\r\n" or "\n\r")?
+    local newlineChar = text:sub(newlinePos, newlinePos)
+    local nextChar    = text:sub(pos, pos)
+    if (nextChar == "\r" or nextChar == "\n") and nextChar ~= newlineChar then
+      pos = pos + 1
+    end
+  end
+  parts[partCount + 1] = text:sub(pos)
+
+  return table.concat(parts)
+end
 
 -- Calculates the "depth" of a long string or comment delimiter.
 -- This counts how many '=' characters follow the initial '['.
@@ -277,13 +347,14 @@ function Tokenizer:calculateDelimiterDepth()
   -- Match a sequence of '=' characters starting from the current position.
   -- "^" ensures we match from the current position, and "=*" matches zero or
   -- more '=' characters.
-  local startMatchPos, endMatchPos = string.find(self.code, "^=*", self.curCharPos)
-  return endMatchPos - startMatchPos + 1
+  local startPos, endPos = string.find(self.code, "^=*", self.curCharPos)
+  return endPos - startPos + 1
 end
 
 --// Consumers //--
 function Tokenizer:skipWhitespace()
-  -- Match optional whitespace characters after the initial whitespace character.
+  -- Match optional whitespace characters after the initial whitespace
+  -- character.
   local _, endPos = string.find(self.code, "^%s*", self.curCharPos + 1)
   self:setCurrentPosition(endPos + 1)
 end
@@ -292,99 +363,46 @@ function Tokenizer:consumeIdentifier()
   -- The initial character has already been verified to be a
   -- valid identifier start. Match any subsequent characters
   -- that are valid followers (letters, digits, underscores).
-  local startPos, endPos = string.find(self.code, "^[0-9a-zA-Z_]*", self.curCharPos)
+  local pattern          = "^[0-9a-zA-Z_]*"
+  local startPos, endPos = string.find(self.code, pattern, self.curCharPos)
   self:setCurrentPosition(endPos + 1)
   return self.code:sub(startPos, endPos)
 end
 
--- Must be called after verifying the hex prefix (0x or 0X) is present.
--- Returns the string representation including the prefix (e.g., "0xFF").
-function Tokenizer:consumeHexadecimalNumber()
-  local startPos = self.curCharPos
-
-  -- Find hex digits after the "0x" or "0X" prefix (skip first 2 chars).
-  -- At least one hex digit is required after the prefix.
-  local _, endPos = string.find(self.code, "^[0-9a-fA-F]+", self.curCharPos + 2)
-  if not endPos then
-    error(string.format(
-      "malformed number near '%s'",
-      self.code:sub(startPos, self.curCharPos - 1)
-    ))
-  end
-
-  local nextChar = self.code:sub(endPos + 1, endPos + 1)
-
-  -- Is it a hexadecimal literal with an exponent part (e.g., 0x2p4)?
-  if nextChar == "p" or nextChar == "P" then
-    local _, exponentEndPos = string.find(self.code, "^[0-9]+", endPos + 2)
-    if not exponentEndPos then
-      error(string.format(
-        "malformed number near '%s'",
-        self.code:sub(startPos, self.curCharPos - 1)
-      ))
-    end
-    endPos = exponentEndPos
-  end
-
-  self:setCurrentPosition(endPos + 1)
-  return self.code:sub(startPos, self.curCharPos - 1)
-end
-
--- Recognizes all Lua 5.1 number formats:
+-- Consumes a number, and returns the token kind, the number's value, and its
+-- original text (e.g., "Number", 255, "0xFF"). All Lua 5.1 formats work:
 --   - Decimal integers:      42, 123
 --   - Floating point:        3.14, .5, 42. (trailing dot is allowed)
---   - Hexadecimal:           0xFF, 0X1A3, 0x2b, 0x2p4 (delegates to helper)
+--   - Hexadecimal:           0xFF, 0X1A3, 0x2b
 --   - Scientific notation:   1e10, 3.14E-2, 5e+3
 --   - Mixed formats:         1.e3 (1000), .5e-1 (0.05)
+--
+-- Just like the official lexer, we don't check the format ourselves. We take
+-- every character that could belong to a number, and let `tonumber` decide if
+-- the result is valid. This is also why "123abc" is a malformed number rather
+-- than a number followed by an identifier.
+-- https://www.lua.org/source/5.1/llex.c.html#read_numeral
 function Tokenizer:consumeNumber()
-  local startPos = self.curCharPos
+  -- Digits and decimal points (e.g., "3.14", or the "0" in "0xFF").
+  local startPos  = self.curCharPos
+  local _, endPos = string.find(self.code, "^[%d%.]+", startPos)
 
-  -- Hexadecimal Case: Check for "0x" or "0X" prefix.
-  -- Pattern: 0[xX][0-9a-fA-F]+[[pP][0-9]+]? (handled in helper)
-  if self:isHexadecimalNumberPrefix() then
-    return self:consumeHexadecimalNumber()
+  -- Is there an exponent (e.g., "1e10")? We only need to handle its start
+  -- here, because it's the only place where a number can contain a sign.
+  local _, exponentPos = string.find(self.code, "^[eE][+-]?", endPos + 1)
+  endPos = exponentPos or endPos
+
+  -- The rest: exponent digits, "xFF" in "0xFF", or invalid characters.
+  _, endPos = string.find(self.code, "^[%w_]*", endPos + 1)
+
+  local numberString = self.code:sub(startPos, endPos)
+  local numberValue  = tonumber(numberString)
+  if not numberValue then
+    self:error(string.format("malformed number near '%s'", numberString))
   end
 
-  -- Decimal Case: Parse the integer part first.
-  -- Match optional leading digits (e.g., "42" in "42.5" or "0" in "0.5").
-  local _, endPos = string.find(self.code, "^[0-9]*", startPos)
-
-  -- Fractional Part: Check for decimal point followed by optional digits.
-  local nextChar = self.code:sub(endPos + 1, endPos + 1)
-  if nextChar == "." then
-    _, endPos = string.find(self.code, "^[0-9]*", endPos + 2)
-  end
-
-  -- Exponent Part: Check for scientific notation (e.g., 1e10, 3.5E-2).
-  -- The exponent must have at least one digit after the optional sign.
-  nextChar = self.code:sub(endPos + 1, endPos + 1)
-  if nextChar == "e" or nextChar == "E" then
-    _, endPos = string.find(self.code, "^[+-]?[0-9]+", endPos + 2)
-
-    if not endPos then
-      error(string.format(
-        "malformed number near '%s'",
-        self.code:sub(startPos, self.curCharPos - 1)
-      ))
-    end
-  end
-
-  -- Done parsing the number, update the tokenizer's
-  -- position to the end of the number.
   self:setCurrentPosition(endPos + 1)
-
-  -- Lua forbids identifiers immediately after numbers (e.g., "123abc").
-  -- This prevents ambiguity: is "123abc" a number or an identifier?
-  -- The official Lua lexer treats this as a malformed number, not an
-  -- identifier. We replicate this behavior for compatibility.
-  if TOKENIZER_CONFIG.IDENTIFIER_START[self.curChar] then
-    error(string.format(
-      "malformed number near '%s'",
-      self.code:sub(startPos, self.curCharPos - 1)
-    ))
-  end
-
-  return self.code:sub(startPos, self.curCharPos - 1)
+  return "Number", numberValue, numberString
 end
 
 -- Called after encountering a backslash (`\`) in a simple string.
@@ -407,16 +425,25 @@ function Tokenizer:consumeEscapeSequence()
     local numberString = self.code:sub(startPos, endPos)
     local number = tonumber(numberString)
     if number > 255 then
-      error(string.format("escape sequence too large near '\\%s'", numberString))
+      self:error(string.format(
+        "escape sequence too large near '\\%s'",
+        numberString
+      ))
     end
 
     self:setCurrentPosition(endPos + 1)
     return string.char(number)
+
+  -- Nothing after the backslash at all?
+  elseif curChar == END_OF_FILE then
+    self:error("Unclosed string")
   end
 
   -- Unknown escape: Lua's lexer is lenient and passes
   -- the character through verbatim (e.g., "\e" -> "e").
-  -- We replicate this quirk for compatibility.
+  -- We replicate this quirk for compatibility. It also handles a backslash at
+  -- the end of a line, which adds a newline to the string and continues it on
+  -- the next line.
   self:consume(1)
   return curChar
 end
@@ -429,9 +456,9 @@ function Tokenizer:consumeSimpleString()
 
   while self.curChar ~= quoteChar do
     if self.curChar == END_OF_FILE then
-      error("Unclosed string")
+      self:error("Unclosed string")
     elseif self.curChar == "\n" then
-      error("Unclosed string (newline found)")
+      self:error("Unclosed string (newline found)")
 
     -- Is it an escape sequence?
     elseif self.curChar == "\\" then
@@ -449,44 +476,68 @@ function Tokenizer:consumeSimpleString()
   return table.concat(stringTable)
 end
 
+-- Consumes the body of a long bracket: the syntax shared by long strings
+-- (`[[...]]`, `[=[...]=]`) and long comments (`--[[...]]`). Must be called
+-- right after the opening bracket was consumed. Returns the raw text between
+-- the brackets.
+--
+-- `depth` is the number of '=' characters in the opening bracket, and
+-- `description` is used in error messages ("long string" / "long comment").
+function Tokenizer:consumeLongBracketBody(depth, description)
+  -- If the first character inside the brackets is a newline, we skip it
+  -- entirely. This is an edge case in the official lexer source, which lets
+  -- you start the text on the line after `[[` without it beginning with an
+  -- empty line.
+  -- Source: https://www.lua.org/source/5.1/llex.c.html#read_long_string
+  if self.curChar == "\n" then
+    self:consume(1)
+  end
+
+  -- Find the closing delimiter, e.g., "]==]" for a depth of 2. The `true`
+  -- argument turns off pattern matching, so "]" needs no escaping.
+  local bodyStartPos     = self.curCharPos
+  local closingDelimiter = "]" .. string.rep("=", depth) .. "]"
+  local startPos, endPos = string.find(
+    self.code,
+    closingDelimiter,
+    bodyStartPos,
+    true
+  )
+  if not endPos then
+    self:error("Unclosed " .. description)
+  end
+
+  -- Lua 5.1 doesn't allow `[[` inside a `[[...]]` block. Lua 5.0 used to
+  -- allow nesting them, so 5.1 rejects it instead of silently changing the
+  -- meaning of old code. Blocks with '=' signs (`[=[...]=]`) are not affected.
+  local body = self.code:sub(bodyStartPos, startPos - 1)
+  if depth == 0 and string.find(body, "[[", 1, true) then
+    self:error("nesting of [[...]] is deprecated")
+  end
+
+  self:setCurrentPosition(endPos + 1)
+  return body
+end
+
 -- Consumes a long string literal using [[...]] or [=[...]=] syntax.
--- Automatically skips a leading newline if present (Lua 5.1 behavior).
 function Tokenizer:consumeLongString()
   self:consume(1) -- Consume the first '['.
   local depth = self:calculateDelimiterDepth()
   self:consume(depth) -- Consume the '=' characters.
 
   if self.curChar ~= "[" then
-    error("Invalid long string delimiter")
+    self:error("Invalid long string delimiter")
   end
   self:consume(1)
-  local firstStringChar = self.curChar
 
-  -- Long string starts with a newline?
-  if firstStringChar == "\n" then
-    -- If the first character inside the long string is a newline,
-    -- we skip it entirely. This is an edge case in the official lexer source.
-    -- Source: https://www.lua.org/source/5.1/llex.c.html#read_long_string
-
-    -- Skip it.
-    self:consume(1)
-  end
-
-  local stringStartPos   = self.curCharPos
-  local closingDelimiter = "%]" .. string.rep("=", depth) .. "%]"
-  local startPos, endPos = string.find(self.code, closingDelimiter, self.curCharPos)
-  if not endPos then
-    error("Unclosed long string")
-  end
-
-  self:setCurrentPosition(endPos + 1)
-  return self.code:sub(stringStartPos, startPos - 1)
+  return self:consumeLongBracketBody(depth, "long string")
 end
 
--- Uses the operator trie for longest prefix matching.
+-- Uses the operator trie for longest prefix matching ("maximal munch").
+-- E.g., for `a<=b`, it consumes `<=` rather than `<` followed by `=`.
 function Tokenizer:consumeOperator()
   local node = TOKENIZER_CONFIG.OPERATOR_TRIE
-  local operator
+  local operator, operatorLength
 
   -- Walk the trie character by character.
   local startPos   = self.curCharPos
@@ -503,19 +554,26 @@ function Tokenizer:consumeOperator()
 
     -- If this node represents a valid operator, remember it.
     -- We keep going to see if there's a longer match (greedy matching).
-    operator   = node.value
+    --
+    -- Not every node is a complete operator: in the path "~" -> "=", only the
+    -- second node is, as "~" alone isn't a Lua operator. So we only remember
+    -- complete operators, and never forget a match we've already found.
+    if node.value then
+      operator       = node.value
+      operatorLength = newCharPos - startPos + 1
+    end
     newCharPos = newCharPos + 1
   end
 
   if not operator then return end
-  self:consume(newCharPos - startPos)
+  self:consume(operatorLength)
 
   return operator
 end
 
 function Tokenizer:skipShortComment()
   -- Match anything until the next newline or end of input.
-  local _, endPos = string.find(self.code, "[^\n]*", self.curCharPos)
+  local _, endPos = string.find(self.code, "^[^\n]*", self.curCharPos)
   self:setCurrentPosition(endPos + 1)
 end
 
@@ -525,22 +583,15 @@ function Tokenizer:skipLongComment()
   local depth = self:calculateDelimiterDepth()
   self:consume(depth) -- Consume the '=' characters.
 
-  -- Not a complete long-comment delimiter - fall through to the short-comment path.
+  -- Not a complete long-comment delimiter (e.g., `--[=` or `--[ text`).
+  -- Fall through to the short-comment path.
   if self.curChar ~= "[" then
     self:skipShortComment()
     return
   end
   self:consume(1)
 
-  -- Consume the closing delimiter using Lua pattern matching.
-  -- (We're putting the modulo signs around the `]` to escape it in the pattern).
-  local closingDelimiter = "%]" .. string.rep("=", depth) .. "%]"
-  local _, endPos = string.find(self.code, closingDelimiter, self.curCharPos)
-  if not endPos then
-    error("Unclosed long comment")
-  end
-
-  self:setCurrentPosition(endPos + 1)
+  self:consumeLongBracketBody(depth, "long comment")
 end
 
 function Tokenizer:skipComment()
@@ -581,6 +632,9 @@ function Tokenizer:getNextToken()
     end
   end
 
+  -- Whatever we consume from here on is the next token (or a comment).
+  self.tokenStartPos = self.curCharPos
+
   if TOKENIZER_CONFIG.IDENTIFIER_START[curChar] then
     local identifier = self:consumeIdentifier()
 
@@ -603,16 +657,7 @@ function Tokenizer:getNextToken()
     return "String", self:consumeSimpleString()
 
   elseif TOKENIZER_CONFIG.DIGIT[curChar] then
-    local numberString = self:consumeNumber()
-    local numberValue = tonumber(numberString)
-    if not numberValue then
-      error(string.format(
-        "malformed number near '%s'",
-        numberString
-      ))
-    end
-
-    return "Number", numberValue, numberString
+    return self:consumeNumber()
 
   elseif curChar == "-" and self:lookAhead(1) == "-" then
     self:skipComment()
@@ -622,24 +667,17 @@ function Tokenizer:getNextToken()
   elseif curChar == "." then
     local nextChar = self:lookAhead(1)
 
-    -- Repeat the number tokenization logic for the case where a number starts
-    -- with a decimal point (e.g., ".5", ".5e-1", "1.e3").
+    -- A number can also start with a decimal point (e.g., ".5", ".5e-1").
     if TOKENIZER_CONFIG.DIGIT[nextChar] then
-      local numberString = self:consumeNumber()
-      local numberValue = tonumber(numberString)
-      if not numberValue then
-        error(string.format(
-          "malformed number near '%s'",
-          numberString
-        ))
-      end
-
-      return "Number", numberValue, numberString
+      return self:consumeNumber()
 
     elseif nextChar == "." and self:lookAhead(2) == "." then
       self:consume(3)
       return "Vararg", nil
     end
+
+    -- Otherwise, it's either a ".." operator or a single "." - both are
+    -- handled below, after this if-chain.
 
   -- Handle long string literals (with [[...]] or [=[...]=], etc.).
   elseif curChar == "[" then
@@ -666,26 +704,37 @@ function Tokenizer:getNextToken()
   -- If we reach this point, it means the current character doesn't match
   -- any known token kind. This is an error condition, as the character
   -- is not valid in the Lua language syntax.
-  error(string.format(
-    "Unexpected character '%s' at position %d",
-    tostring(curChar),
-    self.curCharPos
-  ))
+  self:error(string.format("Unexpected character '%s'", tostring(curChar)))
 end
 
 --// Tokenizer Main Method //--
 function Tokenizer:tokenize()
   local tokens, tokenIndex = {}, 0
 
+  -- Each token remembers the line it starts on, so the parser can point to
+  -- the right line when it reports a syntax error. We count the newlines
+  -- between the start of the previous token and the start of the current one,
+  -- which means every part of the source is only counted once.
+  local currentLine     = 1
+  local lineCountedUpTo = 1
+  local function updateCurrentLine(pos)
+    local skippedText     = self.code:sub(lineCountedUpTo, pos - 1)
+    local _, newlineCount = string.gsub(skippedText, "\n", "")
+    currentLine     = currentLine + newlineCount
+    lineCountedUpTo = pos
+  end
+
   while self.curChar ~= END_OF_FILE do
     local tokenKind, tokenValue, tokenRaw = self:getNextToken()
 
     if tokenKind then
+      updateCurrentLine(self.tokenStartPos)
       tokenIndex = tokenIndex + 1
       tokens[tokenIndex] = {
         kind  = tokenKind,
         value = tokenValue,
-        raw   = tokenRaw
+        raw   = tokenRaw,
+        line  = currentLine
       }
     end
   end
@@ -693,11 +742,13 @@ function Tokenizer:tokenize()
   -- Append a sentinel EOF token at the end of the stream. The parser can then
   -- assume the current token is always non-nil, removing the need for
   -- `if token then` guards on every token check.
-  table.insert(tokens, {
+  updateCurrentLine(self.curCharPos)
+  tokens[tokenIndex + 1] = {
     kind  = "EOF",
     value = nil,
-    raw   = nil
-  })
+    raw   = nil,
+    line  = currentLine
+  }
 
   return tokens
 end
