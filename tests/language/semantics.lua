@@ -658,7 +658,7 @@ return function(suite)
       suite:it("errors on numeric for loops with missing limits", function()
         suite:assertError(function()
           tlc.compileToProto("for i = 1 do return i end")
-        end, "requires at least a start and limit expression")
+        end, "Expected ',', but found 'do'")
       end)
     end)
 

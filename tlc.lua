@@ -806,52 +806,92 @@ end
 local PARSER_CONFIG = {
   -- Operator Precedence & Associativity Table
   -- -----------------------------------------
-  -- This table drives the "Precedence Climbing" algorithm in `parseBinaryExpression`.
-  -- Each entry is a pair { left_binding_power, right_binding_power } that encodes
-  -- both the operator's precedence and its associativity.
+  -- This table drives the "Precedence Climbing" algorithm in
+  -- `parseBinaryExpression`. Each operator has two "binding powers": a `left`
+  -- one and a `right` one. Together they encode both the operator's precedence
+  -- and its associativity.
   --
   -- Higher numbers mean tighter binding - that is why `*` is evaluated before
-  -- `+` in `1 + 2 * 3`. Left-associative operators (e.g., `+`, `-`) carry
-  -- equal left and right powers, so `1 - 2 - 3` parses as `(1 - 2) - 3`.
-  -- Right-associative operators (e.g., `^`, `..`) carry a slightly higher right
-  -- power, so `a ^ b ^ c` parses as `a ^ (b ^ c)`.
+  -- `+` in `1 + 2 * 3`.
+  --
+  -- The `left` power decides whether an operator may join the expression that
+  -- is currently being parsed, and the `right` power is the limit we pass down
+  -- when parsing the operator's right-hand side. That right-hand side only
+  -- takes operators whose `left` power is *greater* than that limit:
+  --
+  --   * Left-associative operators (e.g., `+`, `-`) carry equal powers. When
+  --     parsing the right side of `1 - 2 - 3`, the second `-` has a left power
+  --     of 6, which isn't greater than the limit of 6, so it's left for the
+  --     outer loop: `(1 - 2) - 3`.
+  --
+  --   * Right-associative operators (e.g., `^`, `..`) carry a slightly LOWER
+  --     right power. When parsing the right side of `a ^ b ^ c`, the second
+  --     `^` has a left power of 10, which is greater than the limit of 9, so
+  --     the right side takes it: `a ^ (b ^ c)`.
+  --
+  -- These are the same numbers the official parser uses:
+  -- https://www.lua.org/source/5.1/lparser.c.html#priority
   PRECEDENCE = {
-    ["+"]   = {6, 6},  ["-"]   = {6, 6}, -- Addition/Subtraction
-    ["*"]   = {7, 7},  ["/"]   = {7, 7}, -- Multiplication/Division
-    ["%"]   = {7, 7},                    -- Modulo
-    ["^"]   = {10, 9},                   -- Exponentiation (Right-associative!)
-    [".."]  = {5, 4},                    -- String Concatenation (Right-associative!)
-    ["=="]  = {3, 3},  ["~="]  = {3, 3}, -- Equality / Inequality
-    ["<"]   = {3, 3},  [">"]   = {3, 3}, -- Less Than / Greater Than
-    ["<="]  = {3, 3},  [">="]  = {3, 3}, -- Less Than or Equal / Greater Than or Equal
-    ["and"] = {2, 2},                    -- Logical AND (Short-circuiting)
-    ["or"]  = {1, 1}                     -- Logical OR (Short-circuiting)
+    ["+"]   = { left = 6,  right = 6 }, -- Addition
+    ["-"]   = { left = 6,  right = 6 }, -- Subtraction
+    ["*"]   = { left = 7,  right = 7 }, -- Multiplication
+    ["/"]   = { left = 7,  right = 7 }, -- Division
+    ["%"]   = { left = 7,  right = 7 }, -- Modulo
+    ["^"]   = { left = 10, right = 9 }, -- Exponentiation (Right-associative!)
+    [".."]  = { left = 5,  right = 4 }, -- Concatenation (Right-associative!)
+    ["=="]  = { left = 3,  right = 3 }, -- Equality
+    ["~="]  = { left = 3,  right = 3 }, -- Inequality
+    ["<"]   = { left = 3,  right = 3 }, -- Less Than
+    [">"]   = { left = 3,  right = 3 }, -- Greater Than
+    ["<="]  = { left = 3,  right = 3 }, -- Less Than or Equal
+    [">="]  = { left = 3,  right = 3 }, -- Greater Than or Equal
+    ["and"] = { left = 2,  right = 2 }, -- Logical AND (Short-circuiting)
+    ["or"]  = { left = 1,  right = 1 }  -- Logical OR (Short-circuiting)
   },
 
   -- Precedence for all unary operators (like `-x` or `not x`).
-  -- They bind tighter than most binary operators but looser than exponentiation.
-  -- (e.g., `-2^3` parses as `-(2^3)`, not `(-2)^3`).
+  -- They bind tighter than most binary operators but looser than
+  -- exponentiation (e.g., `-2^3` parses as `-(2^3)`, not `(-2)^3`).
   UNARY_PRECEDENCE = 8,
 
   -- L-Values (Locator Values).
   -- These are the specific node types that are allowed to appear on the
   -- LEFT side of an assignment (e.g., `x = 1` or `t.k = 1`).
-  -- You can't assign to a number (`5 = 1` is invalid), so "NumericLiteral" isn't here.
+  -- You can't assign to a number (`5 = 1` is invalid), so "NumericLiteral"
+  -- isn't here.
   LVALUE_NODES = createLookupTable({ "Identifier", "IndexExpression" }),
 
   -- Keywords that signal the end of a block. When the parser sees one of
   -- these, it stops parsing statements in the current block and returns
   -- control to the caller that owns that keyword.
-  TERMINATION_KEYWORDS = createLookupTable({ "end", "else", "elseif", "until" }),
+  TERMINATION_KEYWORDS = createLookupTable({
+    "end", "else", "elseif", "until"
+  }),
 
-  UNARY_OPERATORS  = createLookupTable({ "-", "#", "not" }),
-  BINARY_OPERATORS = createLookupTable({
-    "+",  "-",   "*",  "/",
-    "%",  "^",   "..", "==",
-    "~=", "<",   ">",  "<=",
-    ">=", "and", "or"
-  })
+  -- NOTE: There's no separate list of binary operators: every binary operator
+  -- has an entry in the `PRECEDENCE` table above, so we use that instead.
+  UNARY_OPERATORS = createLookupTable({ "-", "#", "not" })
 }
+
+-- How each token kind is described in error messages. Punctuation is shown
+-- the way it appears in the source code (e.g., "RightParen" becomes "')'"),
+-- which is much easier to understand than the name of the token kind.
+--
+-- We build most of it by flipping the tokenizer's punctuation tables around,
+-- so the two can never get out of sync.
+PARSER_CONFIG.TOKEN_KIND_DESCRIPTIONS = {
+  Identifier = "a name",
+  Number     = "a number",
+  String     = "a string",
+  Vararg     = "'...'",
+  EOF        = "<eof>"
+}
+for symbol, kind in pairs(TOKENIZER_CONFIG.SAFE_PUNCTUATION) do
+  PARSER_CONFIG.TOKEN_KIND_DESCRIPTIONS[kind] = "'" .. symbol .. "'"
+end
+for symbol, kind in pairs(TOKENIZER_CONFIG.UNSAFE_PUNCTUATION) do
+  PARSER_CONFIG.TOKEN_KIND_DESCRIPTIONS[kind] = "'" .. symbol .. "'"
+end
 
 local Parser = {}
 Parser.__index = Parser
@@ -867,25 +907,13 @@ function Parser.new(tokens)
   self.currentToken = tokens[1]
   self.currentTokenIndex = 1
 
-  -- A special flag which gets set to `true` when we encounter either
-  -- a `break` statement, or a `return` statement. This is used to prevent
-  -- parsing code that syntactically may be correct, but is semantically invalid.
-  self.shouldTerminateBlock = false
+  -- How many loops we're currently inside of, in the function we're parsing.
+  -- `break` is only allowed when this is above zero.
+  self.loopDepth = 0
 
-  -- A lookup table that maps statement-starting keywords to their corresponding
-  -- parsing functions. This allows the main statement parsing loop to quickly
-  -- dispatch to the correct parser based on the current token.
-  self.statementHandlers = {
-    ["do"]       = self.parseDoStatement,
-    ["break"]    = self.parseBreakStatement,
-    ["for"]      = self.parseForStatement,
-    ["function"] = self.parseFunctionDeclaration,
-    ["if"]       = self.parseIfStatement,
-    ["local"]    = self.parseLocalStatement,
-    ["repeat"]   = self.parseRepeatStatement,
-    ["return"]   = self.parseReturnStatement,
-    ["while"]    = self.parseWhileStatement
-  }
+  -- Whether the function we're parsing accepts varargs (`...`). The main
+  -- chunk always does.
+  self.isVarargFunction = true
 
   return self
 end
@@ -898,30 +926,42 @@ function Parser:peekNext()
   return self.tokens[self.currentTokenIndex + 1]
 end
 
+-- Returns the token we consumed last (the one right before the current one).
+function Parser:peekPrevious()
+  return self.tokens[self.currentTokenIndex - 1]
+end
+
 function Parser:advance(n)
   local newTokenIndex = self.currentTokenIndex + n
   self.currentTokenIndex = newTokenIndex
   self.currentToken = self.tokens[newTokenIndex]
 end
 
+-- Describes a token the way it appears in the source code, e.g., 'end',
+-- 'foo', '42', or '('. Error messages that show the code itself are much
+-- easier to understand than ones that show token kinds like "Keyword [end]".
 function Parser:getTokenDescription(token)
-  if not token.value then return tostring(token.kind) end
-  return string.format("%s [%s]", tostring(token.kind), tostring(token.value))
-end
-
-function Parser:expect(tokenKind, tokenValue)
-  local token = self.currentToken
-  if token.kind == tokenKind and token.value == tokenValue then
-    self:advance(1)
-    return
+  local kind = token.kind
+  if kind == "Keyword" or kind == "Identifier" or kind == "Operator" then
+    return "'" .. token.value .. "'"
+  elseif kind == "Number" then
+    return "'" .. token.raw .. "'"
+  elseif kind == "String" then
+    return string.format("string %q", token.value)
   end
 
-  error(string.format(
-    "Expected %s [%s] token, got: %s",
-    tostring(tokenKind),
-    tostring(tokenValue),
-    self:getTokenDescription(token)
-  ))
+  return PARSER_CONFIG.TOKEN_KIND_DESCRIPTIONS[kind]
+end
+
+-- Throws a syntax error that points to the line of the current token.
+-- Level 0 tells `error` not to prepend TLC's own file name and line number.
+function Parser:error(message)
+  local line = self.currentToken.line
+  if line then
+    message = string.format("[line %d] %s", line, message)
+  end
+
+  error(message, 0)
 end
 
 -- Conditionally consume the current token by kind.
@@ -959,29 +999,32 @@ end
 function Parser:isBinaryOperator()
   local token = self.currentToken
   return (token.kind == "Operator" or token.kind == "Keyword")
-        and PARSER_CONFIG.BINARY_OPERATORS[token.value]
+        and PARSER_CONFIG.PRECEDENCE[token.value] ~= nil
 end
 
 --// Token Expectation //--
 -- These functions verify that the current token matches an expected kind or
 -- keyword and then consume it. If the check fails, they throw an error.
 
+-- Returns the consumed token, so callers can read its value.
 function Parser:expectKind(expectedKind)
+  local token = self.currentToken
   if not self:isTokenKind(expectedKind) then
-    error(string.format(
-      "Expected a %s, but found %s",
-      tostring(expectedKind),
-      tostring(self.currentToken.kind)
+    self:error(string.format(
+      "Expected %s, but found %s",
+      PARSER_CONFIG.TOKEN_KIND_DESCRIPTIONS[expectedKind],
+      self:getTokenDescription(token)
     ))
   end
 
   self:advance(1)
+  return token
 end
 
 function Parser:expectKeyword(keyword)
   if not self:isKeyword(keyword) then
-    error(string.format(
-      "Expected keyword '%s', but found %s",
+    self:error(string.format(
+      "Expected '%s', but found %s",
       keyword,
       self:getTokenDescription(self.currentToken)
     ))
@@ -1005,7 +1048,19 @@ end
 -- `(<parameters>) <body> end`
 function Parser:parseFunctionExpression()
   local parameters, isVararg = self:parseParameterList()
+
+  -- A function body starts with a clean slate: a `break` inside it can't
+  -- jump to a loop outside of the function, and `...` refers to this
+  -- function's own varargs. So we save the outer function's state, and
+  -- restore it once the body is parsed.
+  local outerLoopDepth  = self.loopDepth
+  local outerIsVararg   = self.isVarargFunction
+  self.loopDepth        = 0
+  self.isVarargFunction = isVararg
+
   local body = self:parseCodeBlock()
+  self.loopDepth        = outerLoopDepth
+  self.isVarargFunction = outerIsVararg
   self:expectKeyword("end")
   return { kind = "FunctionExpression",
     body       = body,
@@ -1030,17 +1085,25 @@ end
 --
 -- Used as a utility parser for every statement that opens a `do ... end` block
 -- (e.g., `while`, `for`, and standalone `do` statements).
-function Parser:parseDoEndLoopBlock()
+function Parser:parseDoEndBlock()
   self:expectKeyword("do")
   local body = self:parseCodeBlock()
   self:expectKeyword("end")
   return body
 end
 
+-- Parses the body of a loop with the given parsing function (e.g.,
+-- `Parser.parseDoEndBlock`), keeping track of the fact that `break` is
+-- allowed inside of it.
+function Parser:parseLoopBody(parseBody)
+  self.loopDepth = self.loopDepth + 1
+  local body = parseBody(self)
+  self.loopDepth = self.loopDepth - 1
+  return body
+end
+
 function Parser:expectIdentifier()
-  local currentToken = self.currentToken
-  self:expectKind("Identifier")
-  return currentToken.value
+  return self:expectKind("Identifier").value
 end
 
 -- `<identifier>, <identifier>, ...`
@@ -1055,7 +1118,7 @@ end
 
 -- `(<identifier>, <identifier>, ..., <vararg>)`
 function Parser:parseParameterList()
-  self:expect("LeftParen")
+  self:expectKind("LeftParen")
   local parameters = {}
   local isVararg   = false
 
@@ -1063,38 +1126,17 @@ function Parser:parseParameterList()
     return parameters, isVararg
   end
 
-  -- Keep consuming parameters until we hit `)` or the vararg marker.
+  -- Keep consuming parameters for as long as there are commas between them.
   -- Unlike some languages, Lua does not allow trailing commas here.
-  while true do
-    if self:isTokenKind("Identifier") then
-      table.insert(parameters, self.currentToken.value)
-      self:advance(1)
+  repeat
+    -- Lua 5.1 grammar: once "..." is seen, no more parameters are allowed, so
+    -- we stop here. The ")" check below will catch malformed syntax.
+    isVararg = self:advanceIfMatch("Vararg")
+    if isVararg then break end
 
-    elseif self:isTokenKind("Vararg") then
-      isVararg = true
-      self:advance(1)
-      -- Lua 5.1 grammar: once "..." is seen, no more parameters are allowed.
-      -- This matches the reference parser. We enforce it with a break rather
-      -- than an error because the ")" check below will catch malformed syntax.
-      break
-
-    else
-      error(string.format(
-        "Expected parameter name or '...', but got: %s",
-        self:getTokenDescription(self.currentToken)
-      ))
-    end
-
-    if self.currentToken.kind == "RightParen" then
-      break
-    elseif not self:advanceIfMatch("Comma") then
-      error(string.format(
-        "Expected ',' or ')' after parameter, but got: %s",
-        self:getTokenDescription(self.currentToken)
-      ))
-    end
-  end
-  self:expect("RightParen")
+    table.insert(parameters, self:expectIdentifier())
+  until not self:advanceIfMatch("Comma")
+  self:expectKind("RightParen")
 
   return parameters, isVararg
 end
@@ -1119,15 +1161,10 @@ function Parser:parseIndexSuffix(tableExpression)
     }
 
   -- `table[expression]`
-  elseif self:advanceIfMatch("LeftBracket") then
+  else
+    self:expectKind("LeftBracket")
     indexExpression = self:expectExpression()
     self:expectKind("RightBracket")
-
-  else
-    error(string.format(
-      "Expected '.' or '[' for index expression, but got: %s",
-      self:getTokenDescription(self.currentToken)
-    ))
   end
 
   return { kind = "IndexExpression",
@@ -1148,7 +1185,7 @@ end
 -- table fields can be separated by commas or semicolons, and
 -- the final field can optionally have a trailing separator.
 function Parser:parseTableConstructor()
-  self:expect("LeftBrace")
+  self:expectKind("LeftBrace")
 
   local implicitKeyCounter = 0
   local tableElements      = {}
@@ -1170,9 +1207,12 @@ function Parser:parseTableConstructor()
     -- This is syntactic sugar for `["name"] = "value"`.
     -- <identifier> = <expression>
     --
-    -- This is the only part of the parser that requires lookahead.
-    -- We could potentially use left factoring to avoid it, but it would
-    -- complicate the parser for little gain.
+    -- This is the only part of the parser that requires lookahead: when we
+    -- see an identifier, only the token after it tells us whether this is a
+    -- `name = value` field or an expression like `name + 1`. We could
+    -- potentially use left factoring to avoid it, but it would complicate the
+    -- parser for little gain. The official parser makes the same choice and
+    -- also peeks at the next token here (`luaX_lookahead` in `lparser.c`).
     elseif self:isTokenKind("Identifier") and
            self:peekNext().kind == "Equals" then
       key = { kind = "StringLiteral", value = self.currentToken.value }
@@ -1204,13 +1244,13 @@ function Parser:parseTableConstructor()
       -- Or is the next token the end of the table?
       and not self:isTokenKind("RightBrace")
     then
-      error(string.format(
-        "Expected ',' or ';' after table element, but got: %s",
+      self:error(string.format(
+        "Expected ',' or ';' after table element, but found %s",
         self:getTokenDescription(self.currentToken)
       ))
     end
   end
-  self:expect("RightBrace")
+  self:expectKind("RightBrace")
   return { kind = "TableConstructor", elements = tableElements }
 end
 
@@ -1232,9 +1272,22 @@ function Parser:parseCallSuffix(calleeExpression, isMethodCall)
 
   -- Explicit call with parentheses: `f(a, b)`.
   if curTokenKind == "LeftParen" then
+    -- Lua doesn't need semicolons between statements, which makes this code
+    -- ambiguous:
+    --   local a = f
+    --   (g or h)()
+    -- Is it `local a = f(g or h)()`, or two separate statements? Lua 5.1
+    -- refuses to guess and reports an error if the `(` of a call is on a
+    -- different line than the end of the expression being called.
+    local previousToken = self:peekPrevious()
+    if curToken.line and previousToken.line
+       and curToken.line ~= previousToken.line then
+      self:error("ambiguous syntax (function call x new statement)")
+    end
+
     self:advance(1)
     arguments = self:parseExpressionList()
-    self:expect("RightParen")
+    self:expectKind("RightParen")
 
   -- Call with a single string argument: `print "hello" `
   elseif curTokenKind == "String" then
@@ -1249,8 +1302,9 @@ function Parser:parseCallSuffix(calleeExpression, isMethodCall)
     arguments = { self:parseTableConstructor() }
 
   else
-    error(string.format(
-      "Expected function call arguments (parentheses, string, or table), but got: %s",
+    self:error(string.format(
+      "Expected function call arguments (parentheses, string, or table), "
+      .. "but found %s",
       self:getTokenDescription(curToken)
     ))
   end
@@ -1258,7 +1312,7 @@ function Parser:parseCallSuffix(calleeExpression, isMethodCall)
   return { kind = "FunctionCall",
     callee       = calleeExpression,
     arguments    = arguments,
-    isMethodCall = isMethodCall and true
+    isMethodCall = isMethodCall
   }
 end
 
@@ -1267,14 +1321,14 @@ end
 -- Parses a method call expression (e.g., `object:method(args)`), and
 -- returns a function call AST node.
 function Parser:parseMethodCallSuffix(calleeExpression)
-  self:expect("Colon")
+  self:expectKind("Colon")
 
   -- tb:method(args) is syntactic sugar for tb["method"](tb, args), so we
   -- construct an `IndexExpression` node for the method access, and then
   -- pass that as the base for a normal function call.
   local callBaseNode = {
-    kind = "IndexExpression",
-    base = calleeExpression,
+    kind  = "IndexExpression",
+    base  = calleeExpression,
     index = { kind = "StringLiteral", value = self:expectIdentifier() }
   }
   return self:parseCallSuffix(callBaseNode, true)
@@ -1297,19 +1351,30 @@ end
 --   Method ::= ':' <identifier> <call>
 --
 --   Binary  ::= <unary> {bin_op <unary>}
---   Unary   ::= un_op <unary> | <postfix>
---   Postfix ::= <primary> { <suffix> }
---   Suffix  ::= <call> | <index> | <method>
---   Primary ::= <number>
+--   Unary   ::= un_op <unary> | <simple>
+--   Simple  ::= <number>
 --             | <string>
---             | <identifier>
+--             | 'nil' | 'true' | 'false'
 --             | <vararg>
---             | '(' <expression> ')'
 --             | <anonymous_function>
 --             | <table_constructor>
+--             | <prefix>
+--   Prefix  ::= <primary> { <suffix> }
+--   Suffix  ::= <call> | <index> | <method>
+--   Primary ::= <identifier>
+--             | '(' <expression> ')'
 --
 -- Note that in this notation, `{ term }` means a term can be repeated zero
 -- or more times.
+--
+-- Notice that suffixes can only follow a <primary> (a name or a parenthesized
+-- expression), not a literal. This is why `("hello"):upper()` is valid Lua,
+-- while `"hello":upper()` is not. The official parser uses the same split:
+-- https://www.lua.org/source/5.1/lparser.c.html#simpleexp
+--
+-- For simplicity, TLC parses <simple> and <primary> terms in a single
+-- function (`parsePrimaryExpression`) and checks the "only names and
+-- parentheses can have suffixes" rule in `parsePrefixExpression`.
 
 -- Parses a primary expression (e.g., Number, String, Variable, etc.).
 -- This is the first term that actually gets parsed in an expression.
@@ -1325,10 +1390,7 @@ function Parser:parsePrimaryExpression()
     }
   elseif tokenKind == "String" then
     self:advance(1)
-    return { kind = "StringLiteral",
-      value = currentToken.value,
-      raw   = currentToken.raw
-    }
+    return { kind = "StringLiteral", value = currentToken.value }
   elseif tokenKind == "Keyword" then
     local keyword = currentToken.value
     if keyword == "nil" then
@@ -1362,6 +1424,12 @@ function Parser:parsePrimaryExpression()
 
   -- Variadic argument (vararg) - `...`
   elseif tokenKind == "Vararg" then
+    -- Unlike in Lua 5.0, `...` can only be used in functions that declare it
+    -- in their parameter list.
+    if not self.isVarargFunction then
+      self:error("cannot use '...' outside a vararg function")
+    end
+
     self:advance(1)
     return { kind = "VarargExpression" }
 
@@ -1385,10 +1453,11 @@ function Parser:parsePrefixExpression()
   local primaryExpression = self:parsePrimaryExpression()
   if not primaryExpression then return end
 
-  -- Can't have a suffix if the primary expression is not an identifier.
-  -- This check is the exact reason why you can't index strings/numbers/etc. in Lua
-  -- without them being wrapped in parentheses first. E.g., `variable.index` is valid,
-  -- but `"hello".index` is not - you'd need `("hello").index` instead.
+  -- Only identifiers and parenthesized expressions can have suffixes.
+  -- This check is the exact reason why you can't index strings/numbers/etc. in
+  -- Lua without them being wrapped in parentheses first. E.g., `variable.index`
+  -- is valid, but `"hello".index` is not - you'd need `("hello").index`
+  -- instead.
   --
   -- Examples:
   --   variable.index    valid   (Identifier has a suffix)
@@ -1402,14 +1471,14 @@ function Parser:parsePrefixExpression()
   end
 
   while true do
-    local currentToken     = self.currentToken
-    local currentTokenKind = currentToken.kind
+    local currentTokenKind = self.currentToken.kind
 
-    -- Function call.
-    if currentTokenKind == "LeftParen" then
-      -- NOTE: Lua's grammar can be ambiguous when a function call is
-      -- followed by a parenthesized expression. A semicolon is often
-      -- needed to prevent a parse error. Our parser does not enforce this.
+    -- Function call: `f(x)`, `f "str"`, or `f {}`.
+    if
+      currentTokenKind == "LeftParen"
+      or currentTokenKind == "String"
+      or currentTokenKind == "LeftBrace"
+    then
       primaryExpression = self:parseCallSuffix(primaryExpression, false)
 
     -- Table access.
@@ -1422,13 +1491,6 @@ function Parser:parsePrefixExpression()
     -- Method call.
     elseif currentTokenKind == "Colon" then
       primaryExpression = self:parseMethodCallSuffix(primaryExpression)
-
-    -- Implicit function call syntax (string or table): `f "str"` / `f {}`.
-    elseif
-      currentTokenKind == "String"
-      or currentTokenKind == "LeftBrace"
-    then
-      primaryExpression = self:parseCallSuffix(primaryExpression, false)
     else
       break
     end
@@ -1437,20 +1499,34 @@ function Parser:parsePrefixExpression()
   return primaryExpression
 end
 
-function Parser:parseUnaryOperator()
-  -- <unary> ::= <unary_operator> <unary> | <prefix>
+-- Throws an error for an operator that isn't followed by its operand,
+-- e.g., `1 +` or `not`.
+function Parser:missingOperandError(operator)
+  self:error(string.format(
+    "Expected an expression after '%s', but found %s",
+    operator,
+    self:getTokenDescription(self.currentToken)
+  ))
+end
+
+function Parser:parseUnaryExpression()
+  -- <unary> ::= <unary_operator> <unary> | <simple>
   --
   -- Reads as: A unary expression is either a unary operator followed by another
-  -- unary expression (e.g., `-x`, `not true`), OR a prefix expression on its own.
+  -- unary expression (e.g., `-x`, `not true`), OR a simple expression on its
+  -- own.
 
   if not self:isUnaryOperator() then
     return self:parsePrefixExpression()
   end
 
+  -- The operand is parsed with the unary binding power as its limit, so it
+  -- only takes binary operators that bind tighter than unary operators. The
+  -- only such operator is `^`, which is why `-2^2` means `-(2^2)`.
   local operator = self.currentToken.value
   self:advance(1)
   local operand = self:parseBinaryExpression(PARSER_CONFIG.UNARY_PRECEDENCE)
-  if not operand then error("Unexpected end") end
+  if not operand then self:missingOperandError(operator) end
 
   return { kind = "UnaryOperator",
     operator = operator,
@@ -1458,28 +1534,44 @@ function Parser:parseUnaryOperator()
   }
 end
 
-function Parser:parseBinaryExpression(previousPrecedence)
-  -- <binary> ::= <unary> <binary_operator> <binary> | <unary>
-  --
-  -- Reads as: A binary expression is either a unary expression followed by
-  -- a binary operator and another binary expression, OR just a unary expression
-  -- on its own. This is a recursive definition, and the `previousPrecedence`
-  -- parameter is what allows us to handle operator precedence correctly.
+-- Parses a binary expression, but only takes the operators whose left binding
+-- power is greater than `minPrecedence`. Operators that bind more loosely are
+-- left for the caller, which will combine our result with them.
+--
+-- Let's walk through `1 + 2 * 3 - 4`, starting with `minPrecedence = 0`:
+--
+--   1. Parse `1`. The next operator is `+` (left power 6 > 0), so we take it
+--      and parse its right side with a limit of 6 (its right power).
+--   2. In that recursive call, parse `2`. The next operator is `*` (7 > 6), so
+--      it belongs to the right side of `+`. Parse its right side with a limit
+--      of 7, which returns just `3`, as `-` (6) is not greater than 7.
+--      We now have `2 * 3`.
+--   3. Still in the recursive call, the next operator is `-` (6), which is not
+--      greater than our limit of 6. Return `2 * 3` to the caller.
+--   4. Back at the top: we have `1 + (2 * 3)`. The next operator is `-`
+--      (6 > 0), so we take it and parse `4`. The result is:
+--        (1 + (2 * 3)) - 4
+--
+-- And for `2 ^ 3 ^ 2`, the right side of the first `^` is parsed with a limit
+-- of 9, but the second `^` has a left power of 10 (10 > 9), so it's taken by
+-- the right side, giving us `2 ^ (3 ^ 2)`.
+function Parser:parseBinaryExpression(minPrecedence)
+  -- <binary> ::= <unary> { <binary_operator> <binary> }
 
-  local expression = self:parseUnaryOperator() -- <unary>
+  local expression = self:parseUnaryExpression() -- <unary>
   if not expression then return end
 
   -- <binary_operator> <binary>
   while self:isBinaryOperator() do
     local operator   = self.currentToken.value
     local precedence = PARSER_CONFIG.PRECEDENCE[operator]
-    if precedence[1] <= previousPrecedence then
+    if precedence.left <= minPrecedence then
       break
     end
     self:advance(1)
 
-    local right = self:parseBinaryExpression(precedence[2])
-    if not right then error("Unexpected end") end
+    local right = self:parseBinaryExpression(precedence.right)
+    if not right then self:missingOperandError(operator) end
 
     expression = { kind = "BinaryOperator",
       operator = operator,
@@ -1502,8 +1594,8 @@ end
 function Parser:expectExpression()
   local expression = self:parseExpression()
   if not expression then
-    error(
-      "Expected an expression, but found: "
+    self:error(
+      "Expected an expression, but found "
       .. self:getTokenDescription(self.currentToken)
     )
   end
@@ -1530,8 +1622,8 @@ end
 function Parser:expectOneOrMoreExpressions()
   local expressions = self:parseExpressionList()
   if #expressions == 0 then
-    error(
-      "Expected at least one expression, but found: "
+    self:error(
+      "Expected at least one expression, but found "
       .. self:getTokenDescription(self.currentToken)
     )
   end
@@ -1551,13 +1643,16 @@ function Parser:parseLocalStatement()
     self:expectKeyword("function")
 
     -- Unlike non-local function declarations (which desugar to assignments),
-    -- local function declarations require special handling to support recursion.
-    -- Consider: `local function foo() return foo() end`
-    -- If we naively translated this to `local foo = function() return foo() end`,
-    -- the inner `foo` would reference the global `foo` instead of the local one.
-    -- The correct desugaring is: `local foo; foo = function() return foo() end`,
-    -- but since our parser returns a single AST node per statement, we represent
-    -- local function declarations as a dedicated node type.
+    -- local function declarations require special handling to support
+    -- recursion. Consider: `local function foo() return foo() end`
+    --
+    -- If we naively translated this to:
+    --   local foo = function() return foo() end
+    -- the inner `foo` would reference the global `foo` instead of the local
+    -- one. The correct desugaring is:
+    --   local foo; foo = function() return foo() end
+    -- but since our parser returns a single AST node per statement, we
+    -- represent local function declarations as a dedicated node type.
     return { kind = "LocalFunctionDeclaration",
       name = self:expectIdentifier(),
       body = self:parseFunctionExpression()
@@ -1581,13 +1676,13 @@ function Parser:parseWhileStatement()
 
   return { kind = "WhileStatement",
     condition = self:expectExpression(),
-    body      = self:parseDoEndLoopBlock()
+    body      = self:parseLoopBody(Parser.parseDoEndBlock)
   }
 end
 
 function Parser:parseRepeatStatement()
   self:expectKeyword("repeat")
-  local body = self:parseCodeBlock()
+  local body = self:parseLoopBody(Parser.parseCodeBlock)
   self:expectKeyword("until")
 
   return { kind = "RepeatStatement",
@@ -1597,19 +1692,24 @@ function Parser:parseRepeatStatement()
 end
 
 function Parser:parseDoStatement()
-  return { kind = "DoStatement", body = self:parseDoEndLoopBlock() }
+  return { kind = "DoStatement", body = self:parseDoEndBlock() }
 end
 
 function Parser:parseReturnStatement()
   self:expectKeyword("return")
   local expressions = self:parseExpressionList()
-  self.shouldTerminateBlock = true
   return { kind = "ReturnStatement", expressions = expressions }
 end
 
 function Parser:parseBreakStatement()
+  -- `break` jumps to the end of the innermost loop, so there must be one.
+  -- The official parser does the same check:
+  -- https://www.lua.org/source/5.1/lparser.c.html#breakstat
+  if self.loopDepth == 0 then
+    self:error("no loop to break")
+  end
+
   self:expectKeyword("break")
-  self.shouldTerminateBlock = true
   return { kind = "BreakStatement" }
 end
 
@@ -1637,9 +1737,10 @@ function Parser:parseForStatement()
   local variableName = self:expectIdentifier()
 
   -- At this point, we must distinguish which form of `for` loop we're parsing.
-  -- A generic loop looks like `for k, v in pairs(t) do ... end`, while a numeric
-  -- loop looks like `for i = 1, 10 do ... end`. The presence of a comma or the
-  -- `in` keyword after the first variable name signals the generic form.
+  -- A generic loop looks like `for k, v in pairs(t) do ... end`, while a
+  -- numeric loop looks like `for i = 1, 10 do ... end`. The presence of a comma
+  -- or the `in` keyword after the first variable name signals the generic
+  -- form.
   local isGenericFor = self:isTokenKind("Comma") or self:isKeyword("in")
   if isGenericFor then
     local iteratorVariables = { variableName }
@@ -1650,28 +1751,26 @@ function Parser:parseForStatement()
     return { kind = "ForGenericStatement",
       iterators   = iteratorVariables,
       expressions = self:expectOneOrMoreExpressions(),
-      body        = self:parseDoEndLoopBlock()
+      body        = self:parseLoopBody(Parser.parseDoEndBlock)
     }
   else
-    self:expect("Equals")
-    local expressions = self:expectOneOrMoreExpressions()
-    if #expressions > 3 then
-      error(
-        "Numeric 'for' loop allows at most a start, limit, "
-        .. "and optional step expression."
-      )
-    elseif #expressions < 2 then
-      error(
-        "Numeric 'for' loop requires at least a start and limit expression."
-      )
+    self:expectKind("Equals")
+    local start = self:expectExpression()
+    self:expectKind("Comma")
+    local limit = self:expectExpression()
+
+    -- The step is optional, and defaults to 1.
+    local step
+    if self:advanceIfMatch("Comma") then
+      step = self:expectExpression()
     end
 
     return { kind = "ForNumericStatement",
       variable = variableName,
-      start    = expressions[1],
-      limit    = expressions[2],
-      step     = expressions[3],
-      body     = self:parseDoEndLoopBlock()
+      start    = start,
+      limit    = limit,
+      step     = step,
+      body     = self:parseLoopBody(Parser.parseDoEndBlock)
     }
   end
 end
@@ -1689,29 +1788,18 @@ function Parser:parseFunctionDeclaration()
   -- Parse the base function name (e.g., `myFunc` in `myFunc.new`).
   local base = { kind = "Identifier", value = self:expectIdentifier() }
 
-  -- Parse the `.field`/`:method` suffix chains, if any.
-  local isMethodDeclaration = false
-  while true do
-    local isDot   = self:isTokenKind("Dot")
-    local isColon = self:isTokenKind("Colon")
-    if not (isDot or isColon) then
-      break
-    end
-    self:advance(1) -- Consume the dot or colon.
+  -- Parse the `.field` suffixes, if any.
+  while self:isTokenKind("Dot") do
+    base = self:parseIndexSuffix(base)
+  end
 
-    base = {
-      kind  = "IndexExpression",
+  -- A method (with `:`) is always the last part of the function name.
+  local isMethodDeclaration = self:advanceIfMatch("Colon")
+  if isMethodDeclaration then
+    base = { kind = "IndexExpression",
       base  = base,
-      index = { kind = "StringLiteral",
-        value = self:expectIdentifier()
-      }
+      index = { kind = "StringLiteral", value = self:expectIdentifier() }
     }
-
-    if isColon then
-      isMethodDeclaration = true
-      -- A method (with `:`) is always the last part of the function name.
-      break
-    end
   end
 
   local funcExpr = self:parseFunctionExpression()
@@ -1736,7 +1824,7 @@ function Parser:parseAssignment(firstLvalue)
   while self:advanceIfMatch("Comma") do
     local nextLValue = self:parsePrefixExpression()
     if not self:isValidAssignmentLvalue(nextLValue) then
-      error(
+      self:error(
         "Invalid assignment target: expected identifier or table index, got "
         .. tostring(nextLValue and nextLValue.kind or "nil")
       )
@@ -1752,24 +1840,34 @@ end
 
 -- Parse the ambiguous "prefix-expression statement" form.
 --
--- In Lua, a statement that starts with an identifier can be either a function call
--- or an assignment, and we can't know which one until we see what comes after it.
+-- In Lua, a statement that starts with an identifier can be either a function
+-- call or an assignment, and we can't know which one until we see what comes
+-- after it.
 --
 -- For example:
 --   `f(x)`  -> call statement
 --   `f = 1` -> assignment
 --
--- We solve this ambiguity by first parsing the prefix expression - which can be
--- either a simple variable or a more complex expression with indexing and method
--- calls - and then checking if it forms a valid function call or assignment target.
--- (Lua's grammar is technically LL(1) but this particular form requires
--- unbounded lookahead if parsed naively - the prefix-expression approach
--- is the standard solution.)
+-- We solve this ambiguity by first parsing the prefix expression - which can
+-- be either a simple variable or a more complex expression with indexing and
+-- method calls - and then checking if it forms a valid function call or
+-- assignment target.
+--
+-- This is one of the places where Lua's grammar is NOT LL(1): with a single
+-- token of lookahead, `a.b.c.d(x)` and `a.b.c.d = x` look the same until the
+-- very end. Parsing the shared prefix first is the standard solution, and it's
+-- what the official parser does as well.
 function Parser:parseCallOrAssignment()
   local expression = self:parsePrefixExpression()
+  if not expression then
+    self:error(
+      "Invalid statement: unexpected "
+      .. self:getTokenDescription(self.currentToken)
+    )
+  end
 
   -- Function call statement (e.g., `f(x)`, `obj:method()`, `print "hello"`).
-  if expression and expression.kind == "FunctionCall" then
+  if expression.kind == "FunctionCall" then
     -- It's already parsed as a FunctionCall node, so we just need to wrap it in
     -- a CallStatement node for the statement-level AST.
     return { kind = "CallStatement", expression = expression }
@@ -1779,9 +1877,9 @@ function Parser:parseCallOrAssignment()
     return self:parseAssignment(expression)
   end
 
-  error(string.format(
+  self:error(string.format(
     "Invalid statement: expected an identifier or function call, but got '%s'",
-    tostring(expression and expression.kind)
+    expression.kind
   ))
 end
 
@@ -1803,9 +1901,9 @@ function Parser:parseNextStatement()
       return nil
     end
 
-    local handler = self.statementHandlers[keyword]
+    local handler = Parser.STATEMENT_HANDLERS[keyword]
     if not handler then
-      error("Unsupported keyword used as a statement starter: " .. keyword)
+      self:error("Unsupported keyword used as a statement starter: " .. keyword)
     end
     node = handler(self) -- e.g., self:parseWhileStatement().
 
@@ -1815,8 +1913,8 @@ function Parser:parseNextStatement()
     node = self:parseCallOrAssignment()
   end
 
-  -- Statements can optionally be separated by a semicolon.
-  -- In Lua 5.1, a semicolon can't appear after another semicolon.
+  -- Each statement can optionally be followed by a single semicolon.
+  -- In Lua 5.1, empty statements don't exist, so `;;` is a syntax error.
   self:advanceIfMatch("Semicolon")
 
   return node
@@ -1825,9 +1923,9 @@ end
 -- Parse a sequence of statements until we hit a block terminator such as
 -- `end`, `elseif`, `else`, `until`, or EOF.
 --
--- `return` and `break` are tracked with `shouldTerminateBlock` so we stop
--- parsing statements after them, matching Lua's rule that nothing meaningful
--- can appear later in the same block.
+-- We stop parsing statements after `return` and `break`, matching Lua 5.1's
+-- rule that they must be the last statement of a block. Anything after them
+-- will make the parent parser fail, as it expects a block terminator.
 function Parser:parseCodeBlock()
   local node = { kind = "Block", statements = {} }
   local nodeList  = node.statements
@@ -1846,8 +1944,9 @@ function Parser:parseCodeBlock()
     nodeList[nodeCount] = statementNode
 
     -- `return` / `break` terminates the current block.
-    if self.shouldTerminateBlock then
-      self.shouldTerminateBlock = false
+    local statementKind = statementNode.kind
+    if statementKind == "ReturnStatement"
+       or statementKind == "BreakStatement" then
       break
     end
   end
@@ -1858,10 +1957,28 @@ end
 --// MAIN //--
 function Parser:parse()
   local body = self:parseCodeBlock()
-  self:expect("EOF") -- Make sure we consumed all tokens.
+  self:expectKind("EOF") -- Make sure we consumed all tokens.
 
   return { kind = "Program", body = body }
 end
+
+-- A lookup table that maps statement-starting keywords to their corresponding
+-- parsing functions. This allows the main statement parsing loop to quickly
+-- dispatch to the correct parser based on the current token.
+--
+-- NOTE: It's defined down here, because the parsing functions must already
+-- exist when we store them in the table.
+Parser.STATEMENT_HANDLERS = {
+  ["do"]       = Parser.parseDoStatement,
+  ["break"]    = Parser.parseBreakStatement,
+  ["for"]      = Parser.parseForStatement,
+  ["function"] = Parser.parseFunctionDeclaration,
+  ["if"]       = Parser.parseIfStatement,
+  ["local"]    = Parser.parseLocalStatement,
+  ["repeat"]   = Parser.parseRepeatStatement,
+  ["return"]   = Parser.parseReturnStatement,
+  ["while"]    = Parser.parseWhileStatement
+}
 
 -- ============================================================================
 --                             (づ｡◕‿‿◕｡)づ
