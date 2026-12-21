@@ -2031,14 +2031,18 @@ Parser.STATEMENT_HANDLERS = {
 -- (R(1)), which is freed as soon as ADD consumes it. The local `x` maps to
 -- R(0), which is exactly where the final result already lives.
 
--- Maximum amount of table elements for a single SETLIST instruction.
--- If more elements are needed, multiple SETLIST instructions are emitted.
-local SETLIST_MAX = 50
+-- The number of positional table elements a single SETLIST instruction stores
+-- ("fields per flush"). Larger tables are filled with multiple SETLISTs, and
+-- the VM needs the same number to work out which indices a SETLIST writes to.
+-- https://www.lua.org/source/5.1/lopcodes.h.html#LFIELDS_PER_FLUSH
+local FIELDS_PER_FLUSH = 50
 
 local CODE_GENERATOR_CONFIG = {
   -- Stack Limits.
-  -- Lua 5.1 allows up to 255 registers per function. We reserve a few for
-  -- internal safety, capping user registers slightly lower.
+  -- The A operand is 8 bits wide, so registers can't go above 255. Lua 5.1
+  -- uses an even lower limit of 250 registers per function (`MAXSTACK` in
+  -- `llimits.h`), and so do we.
+  -- https://www.lua.org/source/5.1/llimits.h.html#MAXSTACK
   MIN_STACK_SIZE = 2,
   MAX_REGISTERS  = 250,
 
@@ -2069,15 +2073,15 @@ local CODE_GENERATOR_CONFIG = {
     ["%"] = "MOD", ["^"] = "POW"
   },
 
-  -- Maps Lua comparison operators to their VM instruction and the `A` operand
-  -- value used to select the comparison sense (true/false branch).
+  -- Maps Lua comparison operators to their VM instruction and the `A` operand,
+  -- which is the result the comparison is checked against (its "sense").
   --
   -- Lua's VM only has EQ, LT, and LE instructions. The "opposite" operators
   -- (>, >=, ~=) are implemented by:
-  --   - ~=: Uses EQ with A=0 (inverts the equality test)
+  --   - ~=: Uses EQ with A=0 (checks that the equality test is false)
   --   - >, >=: Uses LT/LE with operands B and C swapped
   --
-  -- For > and >=, the operand ORDER is also flipped: `a > b` is compiled as
+  -- For > and >=, the operand ORDER is flipped: `a > b` is compiled as
   -- `b < a` by swapping which value goes into the B field and which into C.
   -- This is why the table maps both ">" and "<" to "LT" with the same A=1:
   -- the difference is entirely in the swap, which is handled in BinaryOperator.
@@ -2092,10 +2096,12 @@ local CODE_GENERATOR_CONFIG = {
 
 --// Utility Functions //--
 
--- Packs an 8-bit table array operand into the "exponential" format used
--- by the Lua VM for the NEWTABLE instruction. This allows us to encode
--- larger table sizes than would fit in a single byte, at the cost of
--- some precision for larger sizes (e.g., 17 and 18 both encode to 18).
+-- Packs a table size into the "floating point byte" format used by the
+-- NEWTABLE instruction: a tiny float with a 3-bit mantissa and a 5-bit
+-- exponent. This allows us to encode larger table sizes than would fit in a
+-- single byte, at the cost of some precision for larger sizes (e.g., 17 and
+-- 18 both encode to 18). The sizes are only a hint for the VM to preallocate
+-- memory, so rounding them up is harmless.
 --
 -- Reference: https://www.lua.org/source/5.1/lobject.c.html#luaO_int2fb
 local function encodeTableSize(size)
@@ -2141,23 +2147,25 @@ end
 
 --// Scope Management //--
 
--- By the time we leave a function scope, every temporary register should have
--- been freed. That means the only live registers left should be the ones owned
--- by declared locals in that function scope.
+-- By the time we leave a scope, every temporary register should have been
+-- freed. That means the only live registers left should be the ones that
+-- existed before the scope started, plus one register per local declared in
+-- the scope. If that's not the case, the code generator has a bug somewhere.
+--
+-- NOTE: We count declarations instead of the entries in `scope.locals`,
+-- because declaring the same name twice (`local x; local x`) takes two
+-- registers but leaves only one entry in the table.
 function CodeGenerator:validateRegisterUsage()
-  local currentScope = self.currentScope
-  local currentRegisters = currentScope.allocatedRegisters
-  local variableCount = 0
-  for _ in pairs(currentScope.locals) do
-    variableCount = variableCount + 1
-  end
+  local currentScope   = self.currentScope
+  local expectedCount  = currentScope.baseRegister + currentScope.localCount
+  local allocatedCount = currentScope.allocatedRegisters
 
-  if currentRegisters ~= variableCount then
+  if allocatedCount ~= expectedCount then
     error(string.format(
-      "Register allocation mismatch: allocated %d registers but have %d "
-      .. "variables in scope. This is a compiler bug.",
-      currentRegisters,
-      variableCount
+      "Register allocation mismatch: allocated %d registers but expected %d "
+      .. "when leaving a scope. This is a compiler bug.",
+      allocatedCount,
+      expectedCount
     ))
   end
 end
@@ -2172,8 +2180,10 @@ function CodeGenerator:enterScope(isFunctionScope)
   self.currentScope = {
     parentScope        = parentScope,
     locals             = {},
+    localCount         = 0,
     isFunction         = isFunctionScope,
     needClose          = false,
+    baseRegister       = allocatedRegisters,
     allocatedRegisters = allocatedRegisters
   }
 end
@@ -2192,10 +2202,7 @@ function CodeGenerator:leaveScope()
     error("CodeGenerator: No scope to leave!")
   end
 
-  if currentScope.isFunction then
-    self:validateRegisterUsage()
-  end
-
+  self:validateRegisterUsage()
   self.currentScope = currentScope.parentScope
 
   -- Function scopes don't need OP_CLOSE here because the VM handles
@@ -2225,8 +2232,10 @@ end
 -- Binds a local variable name to a register in the current scope.
 -- If no register is specified, allocates the next available one.
 function CodeGenerator:declareLocalVariable(varName, register)
+  local currentScope = self.currentScope
   register = register or self:allocateRegisters(1)
-  self.currentScope.locals[varName] = register
+  currentScope.locals[varName] = register
+  currentScope.localCount      = currentScope.localCount + 1
   return register
 end
 
@@ -2320,8 +2329,15 @@ end
 -- register window. Returns the index of the LAST allocated register
 -- (e.g., if allocatedRegisters was 3 and count is 2, this returns 4 and
 -- updates allocatedRegisters to 5).
+--
+-- Registers are always allocated and freed like a stack: the next free
+-- register is always `allocatedRegisters`, and freeing gives back the most
+-- recently allocated ones. This keeps register allocation very simple, and
+-- it's also what the official Lua compiler does.
 function CodeGenerator:allocateRegisters(count)
-  if count <= 0 then return end -- Just ignore non-positive counts.
+  if count <= 0 then
+    error("CodeGenerator: Cannot allocate " .. count .. " registers.")
+  end
 
   local currentScope      = self.currentScope
   local previousStackSize = currentScope.allocatedRegisters
@@ -2349,7 +2365,10 @@ function CodeGenerator:freeRegisters(count)
   local currentScope = self.currentScope
   local newStackSize = currentScope.allocatedRegisters - count
   if newStackSize < 0 then
-    error("CodeGenerator: Stack underflow! cannot free below minimum of 0 registers.")
+    error(
+      "CodeGenerator: Stack underflow! cannot free below minimum of 0 "
+      .. "registers."
+    )
   end
 
   currentScope.allocatedRegisters = newStackSize
@@ -2449,10 +2468,12 @@ function CodeGenerator:compileConstantOrExpression(node, register)
   if nodeKind == "NumericLiteral" or nodeKind == "StringLiteral" then
     local constantIndex = self:internConstant(node.value)
 
-    -- Before returning the constant register we must check if it can fit in an
-    -- 8-bit unsigned operand (0-255) first, if not, we put it in a register instead.
-    if -constantIndex < 255 then
-      -- Return the constant index (which is negative) directly as an RK operand.
+    -- RK operands are 9 bits wide: 1 bit says "this is a constant", and the
+    -- other 8 bits hold the constant index. So only the first 256 constants
+    -- (-1 to -256 in our notation) can be used directly. Later constants have
+    -- to be loaded into a register with LOADK first.
+    if -constantIndex <= 256 then
+      -- Return the (negative) constant index directly as an RK operand.
       return constantIndex
     end
   end
@@ -2461,6 +2482,15 @@ function CodeGenerator:compileConstantOrExpression(node, register)
 end
 
 --// Instruction Emission //--
+--
+-- A note on program counters (PCs): a PC is the 1-based index of an
+-- instruction in `proto.code`, so `#self.proto.code` is the PC of the last
+-- emitted instruction, and `#self.proto.code + 1` is the PC of the next one.
+--
+-- Jump offsets are relative to the instruction AFTER the jump, because the
+-- VM has already moved past the jump when it applies the offset. So a jump
+-- with an offset of 0 does nothing, and an offset of 1 skips one instruction.
+
 function CodeGenerator:emitInstruction(opname, a, b, c)
   if not a then
     error("CodeGenerator: Missing 'a' operand for instruction " .. opname)
@@ -2483,14 +2513,20 @@ function CodeGenerator:emitInstruction(opname, a, b, c)
   return instruction
 end
 
+-- Emits a jump and returns its PC. Without an offset, the jump is a
+-- placeholder that must be patched later with `patchJump`, once we know where
+-- it should jump to.
 function CodeGenerator:emitJump(offset)
   -- OP_JMP [A, sBx]    pc+=sBx
-  self:emitInstruction("JMP", 0, offset or 1, 0)
+  self:emitInstruction("JMP", 0, offset or 0, 0)
   return #self.proto.code
 end
 
-function CodeGenerator:emitJumpBack(relativeDest)
-  self:emitJump(relativeDest - (#self.proto.code + 1))
+-- Emits a jump to the instruction right AFTER `targetPC - 1`, i.e., to
+-- `targetPC`. Loops use it to jump back to their start.
+function CodeGenerator:emitJumpBack(targetPC)
+  local jumpPC = #self.proto.code + 1
+  self:emitJump(targetPC - (jumpPC + 1))
 end
 
 function CodeGenerator:patchJump(fromPC, toPC)
@@ -2529,6 +2565,10 @@ end
 --
 -- If any scope inside the loop captured upvalues (needClose), an
 -- OP_CLOSE is emitted at the break target to clean them up.
+--
+-- NOTE: The CLOSE is emitted with the scope that is current when `breakable`
+-- is called, so callers must call it OUTSIDE of the scope of the loop body.
+-- Otherwise, the body's locals wouldn't be closed.
 function CodeGenerator:breakable(callback)
   local previousPendingJumps = self.pendingBreakJumps
   self.pendingBreakJumps = {}
@@ -2632,7 +2672,12 @@ function CodeGenerator:assignValuesToRegisters(nodes, index, copyFromRegister)
     self:assignValuesToRegisters(nodes, index + 1, copyFromRegister + 1)
 
     -- OP_SETTABLE [A, B, C]    R(A)[RK(B)] := RK(C)
-    self:emitInstruction("SETTABLE", baseRegister, indexRegister, copyFromRegister)
+    self:emitInstruction(
+      "SETTABLE",
+      baseRegister,
+      indexRegister,
+      copyFromRegister
+    )
     self:freeIfRegister(indexRegister)
     self:freeIfRegister(baseRegister)
 
@@ -2645,73 +2690,38 @@ function CodeGenerator:assignValuesToRegisters(nodes, index, copyFromRegister)
   )
 end
 
--- Processes one SETLIST "page" of implicit table elements.
+-- Stores the positional table elements that are waiting in the registers
+-- right after the table, using a single SETLIST instruction.
 --
--- Lua's SETLIST instruction uses the C operand to encode which "page"
--- of 50 elements to write (C=1 means indices 1-50, C=2 means 51-100,
--- etc.). Large tables need multiple SETLIST instructions, one per page.
---
--- If the very last element is a multret (e.g., `{f()}`), we pass B=0
--- to SETLIST, which means "take all values up to the stack top."
-function CodeGenerator:compileTablePage(
-  startFromRegister,
-  implicitElems,
-  page,
-  totalPages,
-  isLastElemImplicit
+-- SETLIST's C operand is the "page" (or batch) number: C=1 writes indices
+-- 1-50, C=2 writes indices 51-100, and so on. The B operand is the number of
+-- elements to store, where B=0 means "everything up to the top of the stack",
+-- which is how a multret last element (e.g., `{f()}`) stores all its values.
+function CodeGenerator:flushTableItems(
+  tableRegister,
+  pendingCount,
+  storedCount,
+  isMultret
 )
-  local startIndex   = (page - 1) * SETLIST_MAX + 1
-  local endIndex     = math.min(page * SETLIST_MAX, #implicitElems)
-  local elementCount = endIndex - startIndex + 1
-  local isLastPage   = (page == totalPages)
-  local lastElement  = implicitElems[#implicitElems]
+  local page = storedCount / FIELDS_PER_FLUSH + 1
 
-  -- Determine if the last element of this batch is the absolute last element
-  -- of the table constructor AND if it should be treated as a multret.
-  local isMultret = isLastPage
-                  and isLastElemImplicit
-                  and self:isMultiReturnNode(lastElement.value)
-
-  for elemIdx = startIndex, endIndex do
-    local isLastInBatch = (elemIdx == endIndex)
-
-    -- Only the absolute last element gets -1 (multret), others get 1.
-    local returnCount  = (isLastInBatch and isMultret and -1) or 1
-    local elemValue    = implicitElems[elemIdx].value
-    local elemRegister = self:allocateRegisters(1)
-
-    self:compileExpressionNode(elemValue, elemRegister, returnCount)
+  -- The C operand is 9 bits, limiting it to 511. This caps table
+  -- constructors at 511 * 50 positional elements (25550). Official Lua 5.1
+  -- handles overflows by setting C=0 and storing the page number in the
+  -- next "instruction" slot. TLC errors out instead for simplicity.
+  if page > 511 then
+    error("CodeGenerator: Table page overflow! Maximum of 511 pages allowed.")
   end
-
-  -- B = 0 means "take all values from stack top" (used for multret).
-  -- Otherwise, B is the number of elements to set.
-  local setListCount = (isMultret and 0) or elementCount
 
   -- OP_SETLIST [A, B, C]    R(A)[(C-1)*FPF+i] := R(A+i), 1 <= i <= B
   -- FPF stands for "fields per flush" and is 50 in Lua 5.1.
-  self:emitInstruction("SETLIST", startFromRegister, setListCount, page)
-  self:freeRegisters(elementCount)
-end
-
--- Splits table constructor elements into two lists:
---   - implicitElems: positional entries like {1, 2, 3} (use SETLIST)
---   - explicitElems: keyed entries like {a=1, [2]=3} (use SETTABLE)
---
--- They are processed differently because SETLIST can batch-assign
--- consecutive integer keys efficiently, while SETTABLE handles
--- one key-value pair at a time.
-function CodeGenerator:splitTableElements(elements)
-  local implicitElems = {}
-  local explicitElems = {}
-  for _, element in ipairs(elements) do
-    if element.isImplicit then
-      table.insert(implicitElems, element)
-    else
-      table.insert(explicitElems, element)
-    end
-  end
-
-  return implicitElems, explicitElems
+  self:emitInstruction(
+    "SETLIST",
+    tableRegister,
+    (isMultret and 0) or pendingCount,
+    page
+  )
+  self:freeRegisters(pendingCount)
 end
 
 --// Expression Handlers //--
@@ -2768,17 +2778,21 @@ function CodeGenerator:BinaryOperator(node, register)
   -- Short-circuit operators (and, or)
   --
   -- These skip evaluating the right operand if the left operand's value
-  -- determines the result.
+  -- determines the result: `false and x` is always false, and `true or x`
+  -- is always true, so `x` doesn't need to be evaluated.
   --
   -- Implementation:
   --   1. Evaluate left operand into `register`.
-  --   2. TEST if short-circuit should trigger; skip next JMP if so.
-  --   3. JMP over right operand evaluation.
+  --   2. TEST checks whether the left value already decides the result
+  --      (falsy for `and`, truthy for `or`). If it does, the VM runs the
+  --      JMP below; otherwise it skips it.
+  --   3. JMP over right operand evaluation, keeping the left value.
   --   4. Evaluate right operand into `register` (overwrites left).
   elseif CODE_GENERATOR_CONFIG.LOGICAL_OPERATOR_LOOKUP[operator] then
     self:compileExpressionNode(left, register)
     local booleanValue = (operator == "and" and 0) or 1
     -- OP_TEST [A, C]    if not (R(A) <=> C) then pc++
+    -- (`<=>` means "has the same truthiness as").
     self:emitInstruction("TEST", register, 0, booleanValue)
     local jumpPC = self:emitJump()
     self:compileExpressionNode(right, register)
@@ -2786,30 +2800,31 @@ function CodeGenerator:BinaryOperator(node, register)
 
   -- Comparison operators (==, ~=, <, >, <=, >=)
   --
-  -- Lua's comparison instructions (EQ, LT, LE) skip the next instruction
-  -- if the condition is false. We use a JMP and two LOADBOOLs to
+  -- Lua's comparison instructions (EQ, LT, LE) don't produce a value.
+  -- Instead, they skip the next instruction if the result of the comparison
+  -- doesn't match their A operand. We use a JMP and two LOADBOOLs to
   -- materialize a boolean result:
   --
-  --   EQ/LT/LE A, B, C     ; if (RK(B) op RK(C)) ~= A then skip
-  --   JMP +1               ; Condition was false, jump to "false" LOADBOOL
+  --   EQ/LT/LE A, B, C     ; if (RK(B) op RK(C)) ~= A then skip the JMP
+  --   JMP +1               ; Comparison matched: jump to the "true" LOADBOOL
   --   LOADBOOL R, 0, 1     ; R := false, skip next instruction
   --   LOADBOOL R, 1, 0     ; R := true
   elseif CODE_GENERATOR_CONFIG.COMPARISON_INSTRUCTION_LOOKUP[operator] then
-    local leftReg      = self:compileConstantOrExpression(left, register)
-    local rightReg     = self:compileConstantOrExpression(right)
-    local nodeOperator = CODE_GENERATOR_CONFIG.COMPARISON_INSTRUCTION_LOOKUP[operator]
-    local instruction, opposite = nodeOperator[1], nodeOperator[2]
+    local comparisonLookup = CODE_GENERATOR_CONFIG.COMPARISON_INSTRUCTION_LOOKUP
+    local leftReg          = self:compileConstantOrExpression(left, register)
+    local rightReg         = self:compileConstantOrExpression(right)
+    local instruction      = comparisonLookup[operator][1]
+    local comparisonSense  = comparisonLookup[operator][2]
 
     -- The Lua VM doesn't have separate instructions for `>` and `>=`.
-    -- Instead, it flips the operands and uses the opposite comparison sense
-    -- (e.g., `a > b` becomes `b < a`).
+    -- Instead, we swap the operands (e.g., `a > b` becomes `b < a`).
     local flip = (operator == ">" or operator == ">=")
     local b, c = leftReg, rightReg
     if flip then b, c = c, b end
 
     -- OP_EQ / OP_LT / OP_LE [A, B, C]    if ((RK(B) op RK(C)) ~= A) then pc++
-    self:emitInstruction(instruction, opposite, b, c)
-    self:emitJump(1) -- Skip next instruction if comparison is false.
+    self:emitInstruction(instruction, comparisonSense, b, c)
+    self:emitJump(1) -- Runs only if the comparison matched.
 
     -- OP_LOADBOOL [A, B, C]    R(A) := (Bool)B; if (C) pc++
     self:emitInstruction("LOADBOOL", register, 0, 1) -- R = false (skip next)
@@ -2828,7 +2843,9 @@ function CodeGenerator:BinaryOperator(node, register)
   --   LOADK  0, -1     ; "Hello, "
   --   LOADK  1, -2     ; "world"
   --   LOADK  2, -3     ; "!"
-  --   CONCAT 3, 0, 2   ; R(3) = R(0) .. R(1) .. R(2)
+  --   CONCAT 0, 0, 2   ; R(0) = R(0) .. R(1) .. R(2)
+  --
+  -- The result overwrites the first operand, so no extra register is needed.
   elseif operator == ".." then
     local bottomRegister = self:compileExpressionNode(left, register)
 
@@ -2862,56 +2879,87 @@ function CodeGenerator:UnaryOperator(node, register)
   self:emitInstruction(opname, register, register)
 end
 
--- Tables are built in two phases. Explicit key-value pairs like
--- `{key="val", [expr]=val}` are each emitted with their own SETTABLE
--- instruction. Consecutive positional elements like `{val1, val2, val3}`
--- are batched into pages of up to 50 entries and emitted with SETLIST.
+-- Tables are built field by field, in source order, because the fields can
+-- have side effects (e.g., `{ f(), g() }` must call `f` before `g`).
 --
--- The last implicit element can be a multret (e.g., {f()}) which
+-- Explicit key-value pairs like `{key="val", [expr]=val}` are each emitted
+-- with their own SETTABLE instruction. Positional elements like
+-- `{val1, val2, val3}` are evaluated into the registers right after the table,
+-- and stored in batches of up to 50 elements with a single SETLIST.
+--
+-- Example: `{ 1, x = 2, 3 }`
+--   NEWTABLE R(0), 2, 1        ; 2 positional elements, 1 keyed one
+--   LOADK    R(1), K(1)        ; Positional element 1
+--   SETTABLE R(0), K("x"), K(2)
+--   LOADK    R(2), K(3)        ; Positional element 2
+--   SETLIST  R(0), 2, 1        ; t[1], t[2] = R(1), R(2)
+--
+-- The last positional element can be a multret (e.g., {f()}), which
 -- expands to fill the remaining table slots.
 function CodeGenerator:TableConstructor(node, register)
   local elements    = node.elements
-  local lastElement = node.elements[#node.elements]
-  local isLastElementImplicit = lastElement and lastElement.isImplicit
-  local implicitElems, explicitElems = self:splitTableElements(elements)
+  local lastElement = elements[#elements]
+  local isLastMultret = lastElement and lastElement.isImplicit
+                       and self:isMultiReturnNode(lastElement.value)
+
+  -- Count the elements, so the VM can preallocate the right table size.
+  local arraySize, hashSize = 0, 0
+  for _, element in ipairs(elements) do
+    if element.isImplicit then
+      arraySize = arraySize + 1
+    else
+      hashSize = hashSize + 1
+    end
+  end
+
+  -- We don't know how many values a multret element will produce, so (just
+  -- like the official compiler) we don't count it.
+  if isLastMultret then
+    arraySize = arraySize - 1
+  end
 
   -- OP_NEWTABLE [A, B, C]    R(A) := {} (size = B,C)
+  -- B is the size of the array part, C is the size of the hash part.
   self:emitInstruction(
     "NEWTABLE",
     register,
-    encodeTableSize(#explicitElems),
-    encodeTableSize(#implicitElems)
+    encodeTableSize(arraySize),
+    encodeTableSize(hashSize)
   )
 
-  for _, elem in ipairs(explicitElems) do
-    local keyRegister   = self:compileExpressionNode(elem.key)
-    local valueRegister = self:compileExpressionNode(elem.value)
+  local pendingCount = 0 -- Positional elements waiting to be stored.
+  local storedCount  = 0 -- Positional elements already stored.
+  for index, element in ipairs(elements) do
+    if element.isImplicit then
+      local isMultret = isLastMultret and (index == #elements)
+      self:compileExpressionNode(
+        element.value,
+        self:allocateRegisters(1),
+        (isMultret and -1) or 1
+      )
+      pendingCount = pendingCount + 1
 
-    -- OP_SETTABLE [A, B, C]    R(A)[RK(B)] := RK(C)
-    self:emitInstruction("SETTABLE", register, keyRegister, valueRegister)
-    self:freeRegisters(2)
+      -- Store the batch once it's full, so we don't run out of registers
+      -- on tables with many elements.
+      if pendingCount == FIELDS_PER_FLUSH then
+        self:flushTableItems(register, pendingCount, storedCount, isMultret)
+        storedCount  = storedCount + pendingCount
+        pendingCount = 0
+      end
+    else
+      local keyOperand   = self:compileConstantOrExpression(element.key)
+      local valueOperand = self:compileConstantOrExpression(element.value)
+
+      -- OP_SETTABLE [A, B, C]    R(A)[RK(B)] := RK(C)
+      self:emitInstruction("SETTABLE", register, keyOperand, valueOperand)
+      self:freeIfRegister(valueOperand)
+      self:freeIfRegister(keyOperand)
+    end
   end
 
-  local totalPages = math.ceil(#implicitElems / SETLIST_MAX)
-
-  -- Table page limit in SETLIST instructions.
-  -- The C operand is 9 bits, limiting it to 511 (1-511 valid range).
-  -- This caps table constructors at 511 * SETLIST_MAX elements (25550 with
-  -- SETLIST_MAX=50). Official Lua 5.1 handles overflows by setting C=0 and
-  -- encoding the page count in the next pseudo-instruction. TLC errors out
-  -- instead for simplicity.
-  if totalPages >= 512 then
-    error("CodeGenerator: Table page overflow! Maximum of 511 pages allowed.")
-  end
-
-  for page = 1, totalPages do
-    self:compileTablePage(
-      register,
-      implicitElems,
-      page,
-      totalPages,
-      isLastElementImplicit
-    )
+  -- Store the remaining positional elements.
+  if pendingCount > 0 then
+    self:flushTableItems(register, pendingCount, storedCount, isLastMultret)
   end
 end
 
@@ -2930,7 +2978,8 @@ function CodeGenerator:Identifier(node, register)
     self:emitInstruction("GETUPVAL", register, self:internUpvalue(varName))
   else
     error(string.format(
-      "CodeGenerator: Unknown variable type for '%s': %s. This should never happen.",
+      "CodeGenerator: Unknown variable type for '%s': %s. "
+      .. "This should never happen.",
       varName,
       varType
     ))
@@ -2942,10 +2991,13 @@ end
 --   R(A+1) = first argument (or `self` for method calls)
 --   R(A+2) = second argument
 --   ...
---   R(A+C-2) ... R(A) = return values after the call
+--   R(A) ... R(A+C-2) = return values after the call
 --
--- The B operand encodes argument count (0 = all results).
--- The C operand encodes expected return count (0 = all results).
+-- The B operand encodes the argument count + 1 (0 = up to the stack top).
+-- The C operand encodes the expected return count + 1 (0 = all results).
+--
+-- `resultRegisters` is the number of values the caller wants, where -1 means
+-- "all of them" (MULTRET). Returns the register of the last result.
 function CodeGenerator:FunctionCall(node, register, resultRegisters)
   local callee       = node.callee
   local arguments    = node.arguments
@@ -2981,17 +3033,23 @@ function CodeGenerator:FunctionCall(node, register, resultRegisters)
     end
   end
 
-  -- Convert `numArgs` from our representation (where -1 = MULTRET, >= 0 = fixed count)
+  -- Convert the counts from our representation (where -1 = MULTRET and
+  -- >= 0 = a fixed count) to the VM's one, which adds 1 to both.
   local argumentCount    = numArgs + 1
-  local returnValueCount = (resultRegisters and resultRegisters + 1) or 2
-  local resultCount      = (register + returnValueCount) - 2
+  local returnValueCount = resultRegisters + 1
 
   -- OP_CALL [A, B, C]    R(A), ... ,R(A+C-2) := R(A)(R(A+1), ... ,R(A+B-1))
   self:emitInstruction("CALL", register, argumentCount, returnValueCount)
   self:freeRegisters(argumentRegisterCount)
-  self:allocateRegisters(returnValueCount - 2)
 
-  return resultCount
+  -- The results are placed where the function was, starting at R(A), and
+  -- R(A) itself was already allocated by the caller. So we only need to
+  -- allocate the registers for the extra results.
+  if resultRegisters > 1 then
+    self:allocateRegisters(resultRegisters - 1)
+  end
+
+  return register + math.max(resultRegisters, 1) - 1
 end
 
 function CodeGenerator:FunctionExpression(node, register)
@@ -3009,17 +3067,25 @@ end
 
 ---@diagnostic disable-next-line: unused-local
 function CodeGenerator:VarargExpression(node, register, resultRegisters)
+  -- The parser already rejects `...` outside of vararg functions, so this
+  -- can only happen with an AST that wasn't made by TLC's parser.
+  if not self.proto.isVararg then
+    error("CodeGenerator: cannot use '...' outside a vararg function")
+  end
+
   -- VARARG's B operand encodes the number of requested values as (count + 1),
   -- where B=0 (count=-1) means "take all varargs". For example:
   --   `local a, b, c = ...`  requests 3 values -> B=4
   --   `return ...`           requests all      -> B=0 (resultRegisters=-1)
-  -- OP_VARARG [A, B]    R(A), R(A+1), ..., R(A+B-1) = vararg
+  -- OP_VARARG [A, B]    R(A), R(A+1), ..., R(A+B-2) = vararg
   self:emitInstruction("VARARG", register, resultRegisters + 1, 0)
 
-  -- the first register was already allocated by the caller via
+  -- The first register was already allocated by the caller via
   -- `:compileExpressionNode`, so we only need to allocate the
   -- remaining (count - 1) registers here.
-  self:allocateRegisters(resultRegisters - 1)
+  if resultRegisters > 1 then
+    self:allocateRegisters(resultRegisters - 1)
+  end
 end
 
 --// Statement Handlers //--
@@ -3027,7 +3093,7 @@ end
 -- Instruction Layout:
 --   <evaluate callee>              ; Load function into register
 --   <evaluate arguments>           ; Process argument list
---   CALL R(A), B, 1                ; Call with 0 return values (B=arg count, C=1)
+--   CALL R(A), B, 1                ; Call with 0 return values (C=1)
 --
 function CodeGenerator:CallStatement(node)
   self:FunctionCall(node.expression, self:allocateRegisters(1), 0)
@@ -3052,6 +3118,8 @@ end
 --                                  ; (patched later when loop ends)
 --
 function CodeGenerator:BreakStatement()
+  -- The parser already rejects `break` outside of loops, so this can only
+  -- happen with an AST that wasn't made by TLC's parser.
   if not self.pendingBreakJumps then
     error("CodeGenerator: no loop to break")
   end
@@ -3076,7 +3144,7 @@ function CodeGenerator:LocalDeclarationStatement(node)
 end
 
 -- Instruction Layout:
---   local function foo() ... end  ; Declare local 'foo' first (enables recursion)
+--   local function foo() ... end  ; Declare 'foo' first (enables recursion)
 --   CLOSURE R(A), [proto_index]   ; Create closure from prototype
 --   [MOVE/GETUPVAL ...]           ; Capture upvalues (pseudo-instructions)
 --   ; R(A) now contains the function, mapped to 'foo'
@@ -3093,6 +3161,10 @@ end
 --   MOVE/SETGLOBAL R(dest), R(0)   ; Assign to 'a'
 --   SETTABLE R(base), K(c), R(1)   ; Assign to 'b.c'
 --   SETTABLE R(base), R(idx), R(2) ; Assign to 'd[e]'
+--
+-- NOTE: The Lua manual leaves the evaluation order in assignments undefined.
+-- TLC evaluates all the values on the right side first, which is enough to
+-- make swaps like `a, b = b, a` work.
 --
 function CodeGenerator:AssignmentStatement(node)
   local lvalues     = node.lvalues
@@ -3171,14 +3243,16 @@ end
 
 -- Instruction Layout:
 --   for i, v in pairs(t) do ... end
---   <evaluate iterator expressions>  ; R(A)=iterator, R(A+1)=state, R(A+2)=control
+--   <evaluate iterator expressions>  ; R(A)=iterator, R(A+1)=state,
+--                                    ; R(A+2)=control
 --   JMP [loop_test]                  ; Jump to iterator call
 --   [loop_start]:                    ; Loop body entry point
 --     <body statements>              ; User code, can access i, v
+--     [CLOSE R(A+3)]                 ; Close i, v, ... if they were captured
 --   [loop_test]:                     ; Iterator call happens here
 --     TFORLOOP R(A), #iterators      ; Call R(A)(R(A+1), R(A+2))
 --                                    ; Sets R(A+3)...R(A+2+C) with results
---                                    ; If R(A+3) != nil: R(A+2)=R(A+3), continue
+--                                    ; If R(A+3) ~= nil: R(A+2)=R(A+3)
 --     JMP [loop_start]               ; Jump back if more values
 --   [loop_end]:                      ; Exit when iterator returns nil
 --
@@ -3187,16 +3261,44 @@ function CodeGenerator:ForGenericStatement(node)
   local expressions = node.expressions
   local body        = node.body
 
+  -- The loop's own scope. It holds the three hidden values that drive the
+  -- loop: the generator (iterator function), the state that is passed to it
+  -- on every call, and the control variable (the generator's latest value).
+  --
+  -- TFORLOOP expects them in R(A), R(A+1) and R(A+2), and they must stay there
+  -- until the loop ends. That's exactly how local variables behave, so we
+  -- declare them as locals. Their names contain parentheses and spaces, which
+  -- identifiers can't have, so user code can never access or shadow them.
+  --
+  -- The official compiler does the same thing, and uses the same names:
+  -- https://www.lua.org/source/5.1/lparser.c.html#forlist
   self:enterScope()
   local baseRegister = self.currentScope.allocatedRegisters
   self:compileExpressionList(expressions, 3)
-  self:declareLocalVariables(iterators)
+  self:declareLocalVariable("(for generator)", baseRegister)
+  self:declareLocalVariable("(for state)",     baseRegister + 1)
+  self:declareLocalVariable("(for control)",   baseRegister + 2)
 
-  local startJmpInstruction = self:emitJump()
-  local loopStartPC = #self.proto.code
+  -- TFORLOOP calls the generator by copying it and its two arguments into
+  -- R(A+3) to R(A+5), so the frame must have room for them, even if the loop
+  -- declares only one variable.
+  if self.proto.maxStackSize < baseRegister + 6 then
+    self.proto.maxStackSize = baseRegister + 6
+  end
+
+  local startJumpPC = self:emitJump()
+  local loopStartPC = #self.proto.code + 1
   self:breakable(function()
-    self:compileChunk(body)
-    self:patchJumpToHere(startJmpInstruction)
+    -- The loop variables (and the body) live in an inner scope that is
+    -- entered and left on every iteration. That way each iteration gets
+    -- fresh variables, and closures created in different iterations don't
+    -- share them. Leaving the scope emits a CLOSE if any of them were
+    -- captured.
+    self:enterScope()
+    self:declareLocalVariables(iterators)
+    self:compileStatementList(body.statements)
+    self:leaveScope()
+    self:patchJumpToHere(startJumpPC)
 
     -- OP_TFORLOOP [A, C]    R(A+3), ... ,R(A+2+C) := R(A)(R(A+1), R(A+2))
     --                       if R(A+3) ~= nil then R(A+2)=R(A+3) else pc++
@@ -3214,7 +3316,7 @@ end
 --   <evaluate start>               ; Result in R(A) - internal control var
 --   <evaluate limit>               ; Result in R(A+1)
 --   <evaluate step or load 1>      ; Result in R(A+2)
---   FORPREP R(A), [loop_start]     ; R(A) -= R(A+2), jump to body
+--   FORPREP R(A), [loop_end]       ; R(A) -= R(A+2), jump to FORLOOP
 --   [loop_start]:                  ; Loop body entry
 --     ; User variable 'i' is in R(A+3), copied from R(A) each iteration
 --     <body statements>
@@ -3231,10 +3333,14 @@ function CodeGenerator:ForNumericStatement(node)
   local stepExpr  = node.step
   local body      = node.body
 
+  -- The loop's own scope, which holds the three hidden loop values: the
+  -- index, the limit, and the step. See `ForGenericStatement` for why they are
+  -- declared as locals. This is what the official compiler does here:
+  -- https://www.lua.org/source/5.1/lparser.c.html#fornum
   self:enterScope()
   local controlRegister = self:compileExpressionNode(startExpr)
-  self:compileExpressionNode(limitExpr)
-  local stepRegister = self:allocateRegisters(1)
+  local limitRegister   = self:compileExpressionNode(limitExpr)
+  local stepRegister    = self:allocateRegisters(1)
 
   if stepExpr then
     self:compileExpressionNode(stepExpr, stepRegister)
@@ -3244,39 +3350,51 @@ function CodeGenerator:ForNumericStatement(node)
     self:emitInstruction("LOADK", stepRegister, self:internConstant(1))
   end
 
+  self:declareLocalVariable("(for index)", controlRegister)
+  self:declareLocalVariable("(for limit)", limitRegister)
+  self:declareLocalVariable("(for step)",  stepRegister)
+
   -- OP_FORPREP [A, sBx]    R(A)-=R(A+2) pc+=sBx
-  -- Prepare the internal loop variable by subtracting the step from the start.
-  -- "sBx" ("b" in our implementation) is the signed offset to jump to the loop body.
+  -- Prepare the internal loop variable by subtracting the step from the start,
+  -- then jump to the FORLOOP instruction, which adds the step back and checks
+  -- whether the loop should run at all. "sBx" ("b" in our implementation) is
+  -- patched below, once we know where the FORLOOP instruction is.
   local forPrepInstruction = self:emitInstruction("FORPREP", controlRegister, 0)
-  local loopStartPC = #self.proto.code
+  local forPrepPC          = #self.proto.code
 
-  -- Declare the loop variable in R(A + 3), not R(A).
-  -- We must use the copied "for" variable value instead of the actual one,
-  -- this is because Lua 5.1 semantics state that the loop variable is constant
-  -- within the loop body. If the user modifies it, the loop should not be affected.
-  -- See: https://github.com/bytexenon/Tiny-Lua-Compiler/issues/11
-  --
-  -- Current register layout:
-  --   R(A)   - internal loop variable (control variable)
-  --   R(A+1) - limit
-  --   R(A+2) - step
-  --   R(A+3) - user loop variable "varName" (copied from R(A) every iteration)
-  self:declareLocalVariable(varName, self:allocateRegisters(1))
   self:breakable(function()
-    self:compileChunk(body)
+    -- The user's loop variable lives in R(A+3), the next free register:
+    --   R(A)   - internal loop variable (control variable)
+    --   R(A+1) - limit
+    --   R(A+2) - step
+    --   R(A+3) - user loop variable "varName"
+    --
+    -- We don't emit any code to set it, because FORLOOP copies R(A) into R(A+3)
+    -- before every iteration. As it's only a copy, the user can modify it
+    -- without affecting the loop itself.
+    -- See: https://github.com/bytexenon/Tiny-Lua-Compiler/issues/11
+    --
+    -- Just like in `ForGenericStatement`, the loop variable and the body are
+    -- in an inner scope, so closures capture a different variable on every
+    -- iteration.
+    self:enterScope()
+    self:declareLocalVariable(varName)
+    self:compileStatementList(body.statements)
+    self:leaveScope()
 
-    local loopEndPC = #self.proto.code
-    local relativeLoopStartPC = loopEndPC - loopStartPC
-    forPrepInstruction.b = relativeLoopStartPC
+    -- Now that we know where the FORLOOP instruction will be, point FORPREP
+    -- at it. (Offsets are relative to the instruction after the jump.)
+    local forLoopPC = #self.proto.code + 1
+    forPrepInstruction.b = forLoopPC - (forPrepPC + 1)
 
     -- OP_FORLOOP [A, sBx]   R(A)+=R(A+2)
     --                       if R(A) <?= R(A+1) then { pc+=sBx R(A+3)=R(A) }
-    --                       (<?= is < or > depending on step sign)
+    --                       (<?= is <= or >= depending on step sign)
     --
     -- Increment the internal loop variable R(A) by the step R(A+2), then jump
-    -- back to the start of the loop if the limit R(A+1) has not been reached,
-    -- copying the new value into the user loop variable R(A+3).
-    self:emitInstruction("FORLOOP", controlRegister, loopStartPC - loopEndPC - 1)
+    -- back to the start of the loop body if the limit R(A+1) has not been
+    -- passed, copying the new value into the user loop variable R(A+3).
+    self:emitInstruction("FORLOOP", controlRegister, forPrepPC - forLoopPC)
   end)
   self:leaveScope()
 end
@@ -3295,7 +3413,7 @@ function CodeGenerator:WhileStatement(node)
   local condition = node.condition
   local body      = node.body
 
-  local startPC = #self.proto.code
+  local startPC = #self.proto.code + 1
   local conditionRegister = self:compileExpressionNode(condition)
 
   -- OP_TEST [A, C]    if not (R(A) <=> C) then pc++
@@ -3325,20 +3443,29 @@ end
 function CodeGenerator:RepeatStatement(node)
   local body        = node.body
   local condition   = node.condition
-  local loopStartPC = #self.proto.code
+  local loopStartPC = #self.proto.code + 1
 
-  -- NOTE: Repeat statements' body and condition are in the same scope.
-  self:enterScope()
   self:breakable(function()
+    -- NOTE: Repeat statements' body and condition are in the same scope,
+    -- so the condition can use the locals declared in the body.
+    self:enterScope()
     self:compileStatementList(body.statements)
     local conditionRegister = self:compileExpressionNode(condition)
 
+    -- The body's locals must be closed on every iteration, but we can't
+    -- wait for `leaveScope` to do it, as the loop jumps back before reaching
+    -- the end of the scope. So we close them right after the condition,
+    -- which both the "repeat" and the "exit" paths go through.
     if self.currentScope.needClose then
       local parentScope = self.currentScope.parentScope
-      local allocatedRegisters = parentScope.allocatedRegisters
 
       -- OP_CLOSE [A]    close all variables in the stack up to (>=) R(A)
-      self:emitInstruction("CLOSE", allocatedRegisters, 0, 0)
+      self:emitInstruction("CLOSE", parentScope.allocatedRegisters, 0, 0)
+
+      -- A `break` also leaves the scope, so it needs a CLOSE as well.
+      self.pendingBreakJumps.needClose = true
+
+      -- Already closed above, so `leaveScope` doesn't have to do it again.
       self.currentScope.needClose = false
     end
 
@@ -3346,8 +3473,8 @@ function CodeGenerator:RepeatStatement(node)
     self:emitInstruction("TEST", conditionRegister, 0, 0)
     self:emitJumpBack(loopStartPC)
     self:freeRegisters(1)
+    self:leaveScope()
   end)
-  self:leaveScope()
 end
 
 -- Instruction Layout (multiple return values):
@@ -3371,10 +3498,20 @@ function CodeGenerator:ReturnStatement(node)
   local isSingleFuncCall = self:isSingleFunctionCall(expressions)
   local numResults, exprRegisterCount
 
+  -- An empty `return` doesn't return any registers, so A doesn't matter.
+  -- But the official bytecode verifier still checks that A is a valid
+  -- register, which `resultRegister` might not be if every register of the
+  -- function is in use. So we use R(0), just like the official compiler.
+  if #expressions == 0 then
+    -- OP_RETURN [A, B]    return R(A), ... ,R(A+B-2)
+    self:emitInstruction("RETURN", 0, 1, 0)
+    return
+
   -- Optimization:
   -- If it's a single function call, we can optimize it to a TAILCALL.
-  -- Tail calls are more efficient as they reuse the current function's stack frame.
-  if isSingleFuncCall then
+  -- Tail calls are more efficient as they reuse the current function's stack
+  -- frame, which means that recursive tail calls can't overflow the stack.
+  elseif isSingleFuncCall then
     self:FunctionCall(
       lastExpression,
       self:allocateRegisters(1), -- This register will be manually freed later.
@@ -3383,7 +3520,9 @@ function CodeGenerator:ReturnStatement(node)
 
     local lastInstruction = self.proto.code[#self.proto.code]
     if not lastInstruction or lastInstruction.opname ~= "CALL" then
-      error("CodeGenerator: Expected CALL instruction for tail call optimization.")
+      error(
+        "CodeGenerator: Expected CALL instruction for tail call optimization."
+      )
     end
 
     -- OP_TAILCALL [A, B, C]    return R(A)(R(A+1), ... ,R(A+B-1))
@@ -3401,6 +3540,15 @@ function CodeGenerator:ReturnStatement(node)
 end
 
 --// Main Dispatch Methods //--
+
+-- Compiles an expression so that its value ends up in `register`, and
+-- returns that register. If no register is given, a new one is allocated,
+-- and the caller is responsible for freeing it.
+--
+-- `resultRegisters` is only used by multret expressions (function calls and
+-- `...`), and it tells them how many values the caller wants: -1 means "all
+-- of them", 0 means "none" (the expression is only evaluated for its side
+-- effects), and the default is 1.
 function CodeGenerator:compileExpressionNode(node, register, resultRegisters)
   if not node then error("Node not found.") end
   register = register or self:allocateRegisters(1)
@@ -3445,8 +3593,23 @@ function CodeGenerator:compileExpressionList(expressionList, expectedRegisters)
   if isLastMultret then
     -- Calculate how many remaining slots need to be filled.
     -- Use -1 to signal "take all results" when no limit is specified.
-    local remaining = (expectedRegisters and (expectedRegisters - singleValueCount)) or -1
-    self:compileExpressionNode(lastExpression, self:allocateRegisters(1), remaining)
+    local remaining = -1
+    if expectedRegisters then
+      remaining = math.max(expectedRegisters - singleValueCount, 0)
+    end
+
+    self:compileExpressionNode(
+      lastExpression,
+      self:allocateRegisters(1),
+      remaining
+    )
+
+    -- None of its values are needed (e.g., `local a = 1, f()`)? We still
+    -- had to call it for its side effects, but the register we gave it holds
+    -- nothing useful, so we give it back.
+    if remaining == 0 then
+      self:freeRegisters(1)
+    end
 
   -- Pad with nils if we have fewer expressions than expected slots.
   -- This implements Lua's semantics: `local a, b, c = 1` sets b and c to nil.
@@ -3465,10 +3628,11 @@ function CodeGenerator:compileExpressionList(expressionList, expectedRegisters)
   return allocatedCount, resultCount
 end
 
--- This function cannot be inlined into `compileChunk` because `repeat ... until`
--- allows the condition to see variables declared in the loop body, which means
--- the body and the condition must share the same scope. Handling that requires
--- explicit scope enter/leave calls in the RepeatStatement handler anyway.
+-- This function cannot be inlined into `compileChunk`, because some statements
+-- need to compile a list of statements in a scope they manage themselves.
+-- E.g., `repeat ... until` allows the condition to see variables declared in
+-- the loop body, which means the body and the condition must share the same
+-- scope, and `for` loops declare their loop variables in the body's scope.
 function CodeGenerator:compileStatementList(statementList)
   for _, node in ipairs(statementList) do
     local nodeHandler = self[node.kind]
@@ -3506,9 +3670,9 @@ function CodeGenerator:compileFunctionBody(node)
   self:compileChunk(node.body)
 
   -- Generate default return statement.
-  -- Every function must always end with a return instruction at the end in order
-  -- to be valid. If we do have an explicit return at the end, we will insert
-  -- the default return regardless.
+  -- Every function must always end with a return instruction in order to be
+  -- valid. Even if there's an explicit return at the end, we still insert
+  -- the default return, as it's simpler than checking for one.
   -- OP_RETURN [A, B]    return R(A), ... ,R(A+B-2)
   self:emitInstruction("RETURN", 0, 1, 0)
   self:leaveScope()
@@ -3589,9 +3753,10 @@ function CodeGenerator:compileFunction(functionNode, outputRegister)
   childProto.upvalueLookup  = nil
 
   -- Strip the upvalue name list down to a plain count. The names were only
-  -- needed during code generation to emit the MOVE/GETUPVAL pseudo-instructions.
-  -- After that, the VM and bytecode emitter only need the count. The Lua 5.1
-  -- binary format does not store upvalue names, so we match that here.
+  -- needed during code generation to emit the MOVE/GETUPVAL
+  -- pseudo-instructions. After that, the VM and bytecode emitter only need the
+  -- count. TLC doesn't emit debug info, which is the only place where the Lua
+  -- 5.1 binary format stores upvalue names.
   childProto.numUpvals = #childProto.upvalues
   childProto.upvalues  = nil
 
@@ -3605,7 +3770,7 @@ end
 -- In Lua, the top-level code (the "main chunk") is itself a function.
 -- It takes no named parameters but always accepts varargs, which is
 -- how command-line arguments are passed (accessible via `...`).
--- This is why `lua -e "print(...)"` can print arguments.
+-- This is why `lua script.lua a b` lets the script read "a" and "b" via `...`.
 function CodeGenerator:generate()
   return self:compileFunction({
     body       = self.ast.body,
@@ -4321,9 +4486,8 @@ local unpack = (unpack or table.unpack) -- Lua 5.1/5.2+ compatibility.
 -- Special value for CALL/TAILCALL/RETURN/etc. to indicate "all arguments/results".
 local USE_CURRENT_TOP = 0
 
--- Maximum amount of implicit (numeric) table fields to set when executing a
--- single SETLIST instruction. This constant is set to the Lua 5.1 limit of 50.
-local FIELDS_PER_FLUSH = SETLIST_MAX
+-- NOTE: SETLIST uses `FIELDS_PER_FLUSH` (50), which is defined in the code
+-- generator section, as both sides must agree on it.
 
 -- Counts vararg arguments accurately, including any trailing nils.
 -- `#{...}` would be wrong because Lua's # operator is undefined for
