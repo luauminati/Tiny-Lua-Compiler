@@ -4473,17 +4473,24 @@ end
 -- `.luac` chunks. This keeps the implementation focused on what matters:
 -- instruction semantics.
 --
--- This VM is intentionally not complete. It skips metamethod dispatch, proper
--- garbage collection, and a handful of other functionality, relying instead on
--- the host Lua environment for those. This is what lets the whole VM fit in a
--- few hundred readable lines.
+-- This VM is intentionally not complete. It doesn't implement metamethod
+-- dispatch, garbage collection, coroutines, or error handling itself. Instead,
+-- it relies on the host Lua environment for those: e.g., `ADD` is executed
+-- with the host's own `+` operator, so `__add` metamethods just work. This is
+-- what lets the whole VM fit in a few hundred readable lines.
+--
+-- One consequence of this is that the VM inherits the host's number
+-- semantics. Lua 5.3+ splits numbers into integers and floats, so when TLC
+-- runs on those versions, `tostring(10 / 2)` gives "5.0" instead of Lua 5.1's
+-- "5".
 --
 -- For a more complete Lua-in-Lua VM, see FiOne:
 --   https://github.com/Rerumu/FiOne
 
 local unpack = (unpack or table.unpack) -- Lua 5.1/5.2+ compatibility.
 
--- Special value for CALL/TAILCALL/RETURN/etc. to indicate "all arguments/results".
+-- Special B/C value for CALL/TAILCALL/RETURN/etc. that means "all the
+-- arguments/results", i.e., everything up to `stackTop`.
 local USE_CURRENT_TOP = 0
 
 -- NOTE: SETLIST uses `FIELDS_PER_FLUSH` (50), which is defined in the code
@@ -4507,9 +4514,8 @@ local VirtualMachine = {}
 --   stack[0..maxStackSize-1]   -> registers for the current closure
 --   constants[]                -> immutable constant pool from the prototype
 --   upvalues[]                 -> captured variables from enclosing scopes
---   stackTop                   -> a value that the VM stores which tells it up
---                                 until which register (stack slot) to return or
---                                 take values from when the USE_CURRENT_TOP is used
+--   stackTop                   -> the register right after the last value in
+--                                 use, used when an operand is USE_CURRENT_TOP
 --
 -- Reference: https://www.lua.org/source/5.1/lvm.c.html#luaV_execute
 function VirtualMachine.executeClosure(closure, ...)
@@ -4522,27 +4528,63 @@ function VirtualMachine.executeClosure(closure, ...)
   -- doesn't have significant performance implications for our educational
   -- purposes, so we take that approach for clarity.
   --
-  -- In the VM we use closures to represent function values, and each closure has
-  -- a reference to its prototype (which contains the instructions and constants),
-  -- the reason why we don't use prototypes instead is because closures allow us
-  -- to hold runtime information like upvalues and the environment, which is
-  -- necessary for executing the function correctly.
+  -- In the VM we use closures to represent function values, and each closure
+  -- has a reference to its prototype (which contains the instructions and
+  -- constants). We don't use prototypes directly, because closures also hold
+  -- runtime information like upvalues and the environment, which is necessary
+  -- for executing the function correctly.
   --
-  -- Think of prototypes as the compile-time blueprint for a function's structure,
-  -- and closures as the runtime instances that carry the actual state needed for
-  -- execution.
+  -- Think of prototypes as the compile-time blueprint for a function's
+  -- structure, and closures as the runtime instances that carry the actual
+  -- state needed for execution.
 
   local stack = {}
 
-  -- stackTop is a useful abstraction that can hold a runtime information of how
-  -- many registers are currently in use. This is especially important for instructions
-  -- like CALL and RETURN where the number of arguments or return values may not be
-  -- know until runtime (when USE_CURRENT_TOP is used). By tracking stackTop, the VM can
-  -- correctly handle these cases without needing to hardcode limits or make assumptions.
+  -- `stackTop` tracks how many registers are currently in use. This is
+  -- especially important for instructions like CALL and RETURN, where the
+  -- number of arguments or return values may not be known until runtime (when
+  -- USE_CURRENT_TOP is used). E.g., in `f(g())`, CALL for `g` sets `stackTop`
+  -- to just past its last result, and CALL for `f` uses it to know how many
+  -- arguments to pass.
   local stackTop = 0
 
+  -- Upvalues
+  -- --------
+  -- An upvalue is a variable that a closure captured from an enclosing
+  -- function. In TLC's VM, an upvalue is a small table that points to where
+  -- the variable's value lives:
+  --
+  --   { stack = <a stack table>, index = <a register in that stack> }
+  --
+  -- While the variable's function is still running, the upvalue is "open":
+  -- it points into that function's `stack`, so the closure and the function
+  -- see (and change) the same value.
+  --
+  -- When the variable goes out of scope (CLOSE), or its function returns
+  -- (RETURN / TAILCALL), the upvalue is "closed": the value is moved into a
+  -- small table of its own (`{ value }`, at index 1), so it survives after the
+  -- register is reused for something else.
+  --
+  -- `openUpvalues` maps registers to their open upvalue, so that two closures
+  -- capturing the same variable share the same upvalue table.
   local openUpvalues = {}
   local highestOpenUpvalue = -1
+
+  -- Closes all open upvalues at or above the given register.
+  local function closeUpvalues(fromRegister)
+    for register = fromRegister, highestOpenUpvalue do
+      local upvalue = openUpvalues[register]
+      if upvalue then
+        upvalue.stack = { stack[register] }
+        upvalue.index = 1
+        openUpvalues[register] = nil
+      end
+    end
+
+    if highestOpenUpvalue >= fromRegister then
+      highestOpenUpvalue = fromRegister - 1
+    end
+  end
 
   local closureEnv    = closure.env
   local closureProto  = closure.proto
@@ -4553,7 +4595,7 @@ function VirtualMachine.executeClosure(closure, ...)
   local protoNumParams = closureProto.numParams
   local protoIsVararg  = closureProto.isVararg
 
-  -- Gets a value from either the stack or constants table. Register or constant.
+  -- Gets a value from either the stack or the constants table (an RK operand).
   --
   -- NOTE: Constant indices are represented as negative numbers
   -- in our instruction operands, so in order to get the correct constant,
@@ -4584,10 +4626,18 @@ function VirtualMachine.executeClosure(closure, ...)
     local opname  = instruction.opname
     local a, b, c = instruction.a, instruction.b, instruction.c
 
-    -- Many Lua VM implementations written in Lua use binary search on sorted
-    -- opcode tables for faster dispatch, reducing lookup time from O(n) to
-    -- O(log n). For clarity and maintainability, TLC uses a simple linear
-    -- if-else chain instead. This makes the code easier to read and modify.
+    -- Now we find the code that runs this instruction. The official VM does
+    -- it with a C `switch` statement on the opcode, which C compilers usually
+    -- turn into a jump table, so every opcode takes the same short time to
+    -- find: https://www.lua.org/source/5.1/lvm.c.html#luaV_execute
+    --
+    -- Lua has no `switch`, so we use a chain of `if`s instead. It checks the
+    -- opcodes one by one, which makes the opcodes at the bottom of the chain
+    -- a bit slower to reach. The faster alternative would be a table of
+    -- handler functions indexed by opname, but each handler would then need
+    -- access to the VM's locals (stack, program counter, upvalues, etc.),
+    -- which would make every instruction harder to read. For TLC, the
+    -- readability is worth more than the speed.
 
     -- OP_MOVE [A, B]    R(A) := R(B)
     -- Copy a value between registers.
@@ -4633,7 +4683,7 @@ function VirtualMachine.executeClosure(closure, ...)
     -- OP_SETGLOBAL [A, Bx]    Gbl[Kst(Bx)] := R(A)
     -- Write a register value into a global variable.
     elseif opname == "SETGLOBAL" then
-      closureEnv[rk(b)] = stack[a]
+      closureEnv[protoConstants[-b]] = stack[a]
 
     -- OP_SETUPVAL [A, B]    UpValue[B] := R(A)
     -- Write a register value into an upvalue.
@@ -4741,34 +4791,24 @@ function VirtualMachine.executeClosure(closure, ...)
 
     -- OP_TEST [A, C]    if not (R(A) <=> C) then pc++
     -- Boolean test, with a conditional jump.
-    -- NOTE: After this instruction, the next instruction will always be a jump.
+    --
+    -- `<=>` means "has the same truthiness as". So if R(A)'s truthiness
+    -- doesn't match C, we skip the next instruction, which is always a JMP.
+    -- Otherwise, the JMP runs normally on the next iteration of the loop.
     elseif opname == "TEST" then
       if (not stack[a]) == (c ~= 0) then
         programCounter = programCounter + 1
-      else
-        -- The Lua 5.1 spec guarantees that TEST/TFORLOOP is always followed by JMP.
-        -- Since TLC's own compiler always emits this sequence, we trust the bytecode
-        -- and skip the validation check for performance.
-        local nextInstruction = protoCode[programCounter + 1]
-        local jumpDistance = nextInstruction.b
-        programCounter = programCounter + 1 + jumpDistance
       end
 
     -- OP_TESTSET [A, B, C]    if (R(B) <=> C) then R(A) := R(B) else pc++
     -- Boolean test, with conditional assignment and jump.
-    -- NOTE: After this instruction, the next instruction will always be a jump.
+    -- NOTE: TLC's code generator never emits TESTSET, but we implement it
+    -- anyway for completeness.
     elseif opname == "TESTSET" then
       if (not stack[b]) == (c ~= 0) then
-        stack[a] = stack[b]
-
-        -- The Lua 5.1 spec guarantees that TEST/TFORLOOP is always followed by JMP.
-        -- Since TLC's own compiler always emits this sequence, we trust the bytecode
-        -- and skip the validation check for performance.
-        local nextInstruction = protoCode[programCounter + 1]
-        local jumpDistance = nextInstruction.b
-        programCounter = programCounter + 1 + jumpDistance
-      else
         programCounter = programCounter + 1
+      else
+        stack[a] = stack[b]
       end
 
     -- OP_CALL [A, B, C]    R(A), ... ,R(A+C-2) := R(A)(R(A+1), ... ,R(A+B-1))
@@ -4807,9 +4847,13 @@ function VirtualMachine.executeClosure(closure, ...)
         stackTop = a + b
       end
 
-      -- Optimization:
-      --   Since TAILCALL always comes before RETURN,
-      --   we can just return the function call results directly.
+      -- This function is about to end, so its variables can't change anymore.
+      closeUpvalues(0)
+
+      -- The real Lua VM reuses the current call frame for the called function.
+      -- We get the same effect for free: a `return f(...)` in the host Lua is
+      -- a proper tail call too, so deep tail recursion in TLC code doesn't
+      -- overflow the host's stack.
       return func(unpack(stack, a + 1, stackTop - 1))
 
     -- OP_RETURN [A, B]    return R(A), ... ,R(A+B-2)
@@ -4819,6 +4863,9 @@ function VirtualMachine.executeClosure(closure, ...)
         stackTop = a + b - 1
       end
 
+      -- Close the upvalues that are still open, so closures created by this
+      -- function don't keep its whole `stack` alive after it returns.
+      closeUpvalues(0)
       return unpack(stack, a, stackTop - 1)
 
     -- OP_FORLOOP [A, sBx]   R(A)+=R(A+2)
@@ -4829,8 +4876,11 @@ function VirtualMachine.executeClosure(closure, ...)
       local step  = stack[a + 2]
       local idx   = stack[a] + step
 
+      -- A positive step counts up to the limit, anything else (including a
+      -- step of 0) counts down. That's why `for i = 1, 3, 0` never runs, while
+      -- `for i = 3, 1, 0` runs forever.
       local shouldContinue = false
-      if step >= 0 then
+      if step > 0 then
         shouldContinue = (idx <= limit)
       else
         shouldContinue = (idx >= limit)
@@ -4845,19 +4895,28 @@ function VirtualMachine.executeClosure(closure, ...)
     -- OP_FORPREP [A, sBx]    R(A)-=R(A+2) pc+=sBx
     -- Initialize a numeric for loop.
     elseif opname == "FORPREP" then
-      local init  = stack[a]
-      local limit = stack[a + 1]
-      local step  = stack[a + 2]
+      -- Strings that look like numbers are accepted too (e.g., `for i = "1",
+      -- "3"`), and converted once here, so the loop itself only sees numbers.
+      --
+      -- The opcode description above doesn't mention it, but the official VM
+      -- also writes the converted limit and step back to their registers. It's
+      -- hidden inside of the `tonumber` macro, which `OP_FORPREP` uses:
+      -- https://www.lua.org/source/5.1/lvm.h.html#tonumber
+      local init  = tonumber(stack[a])
+      local limit = tonumber(stack[a + 1])
+      local step  = tonumber(stack[a + 2])
 
-      if type(init) ~= "number" then
+      if not init then
         error("'for' initial value must be a number")
-      elseif type(limit) ~= "number" then
+      elseif not limit then
         error("'for' limit must be a number")
-      elseif type(step) ~= "number" then
+      elseif not step then
         error("'for' step must be a number")
       end
 
-      stack[a] = init - step
+      stack[a]     = init - step
+      stack[a + 1] = limit
+      stack[a + 2] = step
       programCounter = programCounter + b
 
     -- OP_TFORLOOP [A, C]    R(A+3), ... ,R(A+2+C) := R(A)(R(A+1), R(A+2))
@@ -4872,34 +4931,27 @@ function VirtualMachine.executeClosure(closure, ...)
     --   R(A+2) = control variable
     --   R(A+3) ... = yielded values
     elseif opname == "TFORLOOP" then
-      local cb = a + 3
+      local firstResultRegister = a + 3
 
-      -- Copy function and arguments for the call.
+      -- Call the iterator with the state and the control variable.
       local control  = stack[a + 2]
       local state    = stack[a + 1]
       local iterator = stack[a]
       local results = { iterator(state, control) }
 
-      -- Place results on the stack, starting at cb.
+      -- Place results on the stack, starting at R(A+3).
       -- The number of results to keep is specified by `c`.
-      for i = cb, cb + c - 1 do
-        stack[i] = results[i - cb + 1]
+      for index = 1, c do
+        stack[firstResultRegister + index - 1] = results[index]
       end
 
-      -- Check if the new control variable is nil.
-      if stack[cb] ~= nil then
-        -- If not nil, copy it to R(A+2) (the control variable).
-        stack[cb - 1] = stack[cb]
-
-        -- The Lua 5.1 spec guarantees that TEST/TFORLOOP is always followed by JMP.
-        -- Since TLC's own compiler always emits this sequence, we trust the program
-        -- and skip the validation check for performance.
-        local nextInstruction = protoCode[programCounter + 1]
-        local jumpDistance = nextInstruction.b
-        programCounter = programCounter + 1 + jumpDistance
+      -- Is the new control variable nil? Then the loop is over, and we skip
+      -- the next instruction, which is the JMP back to the loop body.
+      -- Otherwise, we save it to R(A+2) for the next call, and let the JMP
+      -- run normally.
+      if stack[firstResultRegister] ~= nil then
+        stack[a + 2] = stack[firstResultRegister]
       else
-        -- Otherwise, skip the next instruction.
-        -- (Should be the jump back to the loop start.)
         programCounter = programCounter + 1
       end
 
@@ -4916,9 +4968,10 @@ function VirtualMachine.executeClosure(closure, ...)
         len = stackTop - a - 1
       end
 
-      -- If C is 0, it indicates that the next instruction is the C value itself.
-      -- We can't implement it here without making the VM execute actual bytecode,
-      -- so we will just throw an error if we encounter this case.
+      -- If C is 0, the page number is too large for C, and the official
+      -- compiler stores it in the next "instruction" slot instead. TLC's code
+      -- generator never does that (see `flushTableItems`), so we just throw
+      -- an error if we encounter this case.
       if c == 0 then
         error("SETLIST with C=0 is not supported in this VM implementation")
       end
@@ -4929,28 +4982,21 @@ function VirtualMachine.executeClosure(closure, ...)
       end
 
     -- OP_CLOSE [A]    close all variables in the stack up to (>=) R(A)
+    -- See the "Upvalues" comment at the top of this function.
     elseif opname == "CLOSE" then
-      for upvalIdx = a, highestOpenUpvalue do
-        local upvalue = openUpvalues[upvalIdx]
-        if upvalue then
-          upvalue.stack = { stack[upvalue.index] }
-          upvalue.index = 1
-          openUpvalues[upvalIdx] = nil
-        end
-      end
-      highestOpenUpvalue = a - 1
+      closeUpvalues(a)
 
     -- OP_CLOSURE [A, Bx]    R(A) := closure(KPROTO[Bx], R(A), ... ,R(A+n))
     -- Create a new closure (function) and store it in a register.
     elseif opname == "CLOSURE" then
-      local tProto = closureProto.protos[b + 1]
-      local tProtoUpvalues = {}
+      local childProto    = closureProto.protos[b + 1]
+      local childUpvalues = {}
 
       -- Consume pseudo-instructions that bind closure upvalues.
       -- These pseudo-instructions can only be:
       --    `MOVE` (for capturing a local variable)
       --    `GETUPVAL` (for capturing an enclosing upvalue)
-      for upvalueIndex = 1, tProto.numUpvals do
+      for upvalueIndex = 1, childProto.numUpvals do
         programCounter = programCounter + 1
 
         local nextInstruction = protoCode[programCounter]
@@ -4966,10 +5012,10 @@ function VirtualMachine.executeClosure(closure, ...)
           if source > highestOpenUpvalue then
             highestOpenUpvalue = source
           end
-          tProtoUpvalues[upvalueIndex] = upvalue
+          childUpvalues[upvalueIndex] = upvalue
         elseif nextOpname == "GETUPVAL" then
           local upvalue = closureUpvals[source + 1]
-          tProtoUpvalues[upvalueIndex] = upvalue
+          childUpvalues[upvalueIndex] = upvalue
         else
           error(
             "Unexpected instruction while capturing upvalues: "
@@ -4979,8 +5025,8 @@ function VirtualMachine.executeClosure(closure, ...)
       end
 
       local newClosure = {
-        proto    = tProto,
-        upvalues = tProtoUpvalues,
+        proto    = childProto,
+        upvalues = childUpvalues,
         env      = closureEnv
       }
 
@@ -4988,17 +5034,17 @@ function VirtualMachine.executeClosure(closure, ...)
         return VirtualMachine.executeClosure(newClosure, ...)
       end
 
-    -- OP_VARARG [A, B]    R(A), R(A+1), ..., R(A+B-1) = vararg
+    -- OP_VARARG [A, B]    R(A), R(A+1), ..., R(A+B-2) = vararg
     -- Load vararg function arguments into registers.
     elseif opname == "VARARG" then
-      local upperBound = b - 1
+      local valueCount = b - 1
       if b == USE_CURRENT_TOP then
-        stackTop = a + varargCount
-        upperBound = stackTop
+        valueCount = varargCount
+        stackTop   = a + varargCount
       end
 
-      for i = 1, upperBound do
-        stack[a + i - 1] = vararg[i]
+      for index = 1, valueCount do
+        stack[a + index - 1] = vararg[index]
       end
     else
       error("Unimplemented instruction: " .. tostring(opname))
@@ -5014,7 +5060,10 @@ function VirtualMachine.executeClosure(closure, ...)
 end
 
 function VirtualMachine.execute(proto, env, ...)
-  assert(type(proto) == "table", "VirtualMachine.execute: proto must be a table")
+  assert(
+    type(proto) == "table",
+    "VirtualMachine.execute: proto must be a table"
+  )
   assert(type(env) == "table" or env == nil,
     "VirtualMachine.execute: env must be a table or nil"
   )
@@ -5100,7 +5149,7 @@ return {
   run            = run,            -- Code -> Execution
 
   -- Low-Level API (Step-by-Step)
-  tokenize    = tokenize,    -- Code   -> Tokens
+  -- (`tokenize` is the first step as well, see above.)
   parseTokens = parseTokens, -- Tokens -> AST
   generate    = generate,    -- AST    -> Proto
   emit        = emit,        -- Proto  -> Bytecode
