@@ -2245,35 +2245,38 @@ function CodeGenerator:declareLocalVariables(varNames)
   end
 end
 
-function CodeGenerator:getLocalRegister(varName)
-  local scope = self.currentScope
-  while scope do
-    local register = scope.locals[varName]
-    if register then
-      return register
-    elseif scope.isFunction then
-      break
-    end
-    scope = scope.parentScope
-  end
-
-  -- This error should never happen. If it does, it's most likely
-  -- due to a bug in the `CodeGenerator:getVariableType()` function.
-  error(string.format(
-    "Internal error: Assumed local %s is not found. This should never happen.",
-    varName
-  ))
-end
-
-function CodeGenerator:getVariableType(variableName, markScopeForClose)
+-- Figures out what a variable name refers to. There are only three options:
+--
+--   "Local"   - declared in the function we're compiling, so it lives in a
+--               register. The register is returned as the second value.
+--   "Upvalue" - declared in an enclosing function, so it has to be captured
+--               (see `internUpvalue`).
+--   "Global"  - not declared anywhere, so it's looked up in the environment.
+--
+-- We walk the scopes from the innermost to the outermost. The first scope
+-- that declares the name wins, which is how shadowing works:
+--
+--   local x = 1
+--   do
+--     local x = 2
+--     print(x) -- The inner `x` is found first.
+--   end
+--
+-- If `markScopeForClose` is true, the scope the variable was found in is
+-- marked as needing an OP_CLOSE when it ends, because a closure captured it.
+function CodeGenerator:resolveVariable(variableName, markScopeForClose)
   local scope, isUpvalue = self.currentScope, false
 
   while scope do
-    if scope.locals[variableName] then
+    local register = scope.locals[variableName]
+    if register then
       if markScopeForClose then
         scope.needClose = true
       end
-      return (isUpvalue and "Upvalue") or "Local"
+      if isUpvalue then
+        return "Upvalue"
+      end
+      return "Local", register
     elseif scope.isFunction then
       -- Crossing a function boundary changes the meaning of the next match:
       -- from this point on, any found local belongs to an outer function and
@@ -2529,6 +2532,18 @@ function CodeGenerator:emitJumpBack(targetPC)
   self:emitJump(targetPC - (jumpPC + 1))
 end
 
+-- Compiles a condition, and emits a jump that is only taken if the condition is
+-- false. Returns the PC of the jump, so it can be patched later.
+function CodeGenerator:emitJumpIfFalse(condition)
+  local conditionRegister = self:compileExpressionNode(condition)
+
+  -- OP_TEST [A, C]    if not (R(A) <=> C) then pc++
+  -- With C=0, a true condition skips the next instruction (the jump).
+  self:emitInstruction("TEST", conditionRegister, 0, 0)
+  self:freeRegisters(1)
+  return self:emitJump()
+end
+
 function CodeGenerator:patchJump(fromPC, toPC)
   local instruction = self.proto.code[fromPC]
   if not instruction then
@@ -2548,7 +2563,6 @@ function CodeGenerator:patchJumpToHere(fromPC)
 end
 
 function CodeGenerator:patchJumpsToHere(jumpPCs)
-  if not jumpPCs then return end
   local currentPC = #self.proto.code + 1
 
   for _, pc in ipairs(jumpPCs) do
@@ -2590,7 +2604,7 @@ end
 
 -- In Lua, only the LAST expression in a list can expand to multiple
 -- values. Earlier expressions are always adjusted to one value.
--- These helpers detect and handle that distinction.
+-- This helper detects expressions that can do it.
 --
 -- Examples:
 --   return f(), g()     -- f() adjusted to 1 value, g() expands fully
@@ -2601,21 +2615,6 @@ end
 -- Only function calls and vararg expressions (...) can do this.
 function CodeGenerator:isMultiReturnNode(node)
   return node and CODE_GENERATOR_CONFIG.MULTRET_NODES[node.kind]
-end
-
-function CodeGenerator:isMultiReturnList(expressions)
-  if #expressions == 0 then return false end
-
-  local lastExpression = expressions[#expressions]
-  return self:isMultiReturnNode(lastExpression)
-end
-
--- Used to detect tail call optimization opportunities, e.g.: `return f()`.
-function CodeGenerator:isSingleFunctionCall(expressions)
-  if #expressions ~= 1 then return false end
-
-  local expression = expressions[1]
-  return expression.kind == "FunctionCall"
 end
 
 -- Recursively assigns values to lvalues.
@@ -2635,14 +2634,10 @@ function CodeGenerator:assignValuesToRegisters(nodes, index, copyFromRegister)
     self:assignValuesToRegisters(nodes, index + 1, copyFromRegister + 1)
 
     local variableName = node.value
-    local variableType = self:getVariableType(variableName)
+    local variableType, localRegister = self:resolveVariable(variableName)
     if variableType == "Local" then
       -- OP_MOVE [A, B]    R(A) := R(B)
-      self:emitInstruction(
-        "MOVE",
-        self:getLocalRegister(variableName),
-        copyFromRegister
-      )
+      self:emitInstruction("MOVE", localRegister, copyFromRegister)
     elseif variableType == "Upvalue" then
       -- OP_SETUPVAL [A, B]    UpValue[B] := R(A)
       self:emitInstruction(
@@ -2751,7 +2746,7 @@ function CodeGenerator:StringLiteral(node, register)
 end
 
 function CodeGenerator:ParenthesizedExpression(node, register)
-  return self:compileExpressionNode(node.expression, register)
+  self:compileExpressionNode(node.expression, register)
 end
 
 -- Binary operators are split into four categories, each with
@@ -2965,11 +2960,11 @@ end
 
 function CodeGenerator:Identifier(node, register)
   local varName = node.value
-  local varType = self:getVariableType(varName)
+  local varType, localRegister = self:resolveVariable(varName)
 
   if varType == "Local" then
     -- OP_MOVE [A, B]    R(A) := R(B)
-    self:emitInstruction("MOVE", register, self:getLocalRegister(varName))
+    self:emitInstruction("MOVE", register, localRegister)
   elseif varType == "Global" then
     -- OP_GETGLOBAL [A, Bx]    R(A) := Gbl[Kst(Bx)]
     self:emitInstruction("GETGLOBAL", register, self:internConstant(varName))
@@ -2997,7 +2992,7 @@ end
 -- The C operand encodes the expected return count + 1 (0 = all results).
 --
 -- `resultRegisters` is the number of values the caller wants, where -1 means
--- "all of them" (MULTRET). Returns the register of the last result.
+-- "all of them" (MULTRET).
 function CodeGenerator:FunctionCall(node, register, resultRegisters)
   local callee       = node.callee
   local arguments    = node.arguments
@@ -3021,12 +3016,11 @@ function CodeGenerator:FunctionCall(node, register, resultRegisters)
   end
 
   local argumentRegisterCount, numArgs = self:compileExpressionList(arguments)
-  local isArgsMultret = self:isMultiReturnList(arguments)
   if isMethodCall then
     -- Make sure the `CALL` instruction captures the "self" (table) param.
     argumentRegisterCount = argumentRegisterCount + 1
-    if not isArgsMultret then
-      -- Check if it's not multret, as multret already includes all args.
+    if numArgs ~= -1 then
+      -- Check if it's not multret (-1), as multret already includes all args.
       -- Increasing it by one again in `argumentCount` would turn multret into a
       -- fixed count (1), which will make it capture zero args instead of all.
       numArgs = numArgs + 1
@@ -3048,8 +3042,6 @@ function CodeGenerator:FunctionCall(node, register, resultRegisters)
   if resultRegisters > 1 then
     self:allocateRegisters(resultRegisters - 1)
   end
-
-  return register + math.max(resultRegisters, 1) - 1
 end
 
 function CodeGenerator:FunctionExpression(node, register)
@@ -3207,17 +3199,8 @@ function CodeGenerator:IfStatement(node)
     local condition = clause.condition
     local body      = clause.body
 
-    local conditionRegister = self:compileExpressionNode(condition)
-
-    -- OP_TEST [A, C]    if not (R(A) <=> C) then pc++
-    -- If the condition is false, jump to the next instruction.
-    -- (which is always a jump to the next clause)
-    self:emitInstruction("TEST", conditionRegister, 0, 0)
-    self:freeRegisters(1)
-
-    -- This is the jump that occurs if the condition is false.
-    -- We will patch it later to jump to the next clause.
-    local conditionIsFalseJumpPC = self:emitJump()
+    -- We will patch this jump later to jump to the next clause.
+    local conditionIsFalseJumpPC = self:emitJumpIfFalse(condition)
     self:compileChunk(body)
 
     local isLastClause    = (clause == lastClause)
@@ -3413,14 +3396,8 @@ function CodeGenerator:WhileStatement(node)
   local condition = node.condition
   local body      = node.body
 
-  local startPC = #self.proto.code + 1
-  local conditionRegister = self:compileExpressionNode(condition)
-
-  -- OP_TEST [A, C]    if not (R(A) <=> C) then pc++
-  self:emitInstruction("TEST", conditionRegister, 0, 0)
-  self:freeRegisters(1)
-
-  local endJumpPC = self:emitJump()
+  local startPC   = #self.proto.code + 1
+  local endJumpPC = self:emitJumpIfFalse(condition)
   self:breakable(function()
     self:compileChunk(body)
     self:emitJumpBack(startPC)
@@ -3495,7 +3472,8 @@ function CodeGenerator:ReturnStatement(node)
   local expressions      = node.expressions
   local resultRegister   = self.currentScope.allocatedRegisters
   local lastExpression   = expressions[#expressions]
-  local isSingleFuncCall = self:isSingleFunctionCall(expressions)
+  local isSingleFuncCall = #expressions == 1
+                           and lastExpression.kind == "FunctionCall"
   local numResults, exprRegisterCount
 
   -- An empty `return` doesn't return any registers, so A doesn't matter.
@@ -3549,6 +3527,9 @@ end
 -- `...`), and it tells them how many values the caller wants: -1 means "all
 -- of them", 0 means "none" (the expression is only evaluated for its side
 -- effects), and the default is 1.
+--
+-- The node handlers themselves (e.g., `CodeGenerator:Identifier`) return
+-- nothing: they only emit instructions that write to `register`.
 function CodeGenerator:compileExpressionNode(node, register, resultRegisters)
   if not node then error("Node not found.") end
   register = register or self:allocateRegisters(1)
@@ -3558,7 +3539,8 @@ function CodeGenerator:compileExpressionNode(node, register, resultRegisters)
     error("CodeGenerator: Expression node kind not supported: " .. node.kind)
   end
 
-  return register, func(self, node, register, resultRegisters or 1)
+  func(self, node, register, resultRegisters or 1)
+  return register
 end
 
 function CodeGenerator:compileExpressionList(expressionList, expectedRegisters)
@@ -3663,9 +3645,7 @@ function CodeGenerator:compileFunctionBody(node)
   local previousBreakJumpPCs = self.pendingBreakJumps
   self.pendingBreakJumps = nil
   self:enterScope(true) -- Enter function scope.
-  for _, paramName in ipairs(node.parameters) do
-    self:declareLocalVariable(paramName)
-  end
+  self:declareLocalVariables(node.parameters)
 
   self:compileChunk(node.body)
 
@@ -3703,18 +3683,14 @@ function CodeGenerator:generateClosure(proto, outputRegister)
   -- Together they act as metadata for OP_CLOSURE, telling the VM where each
   -- captured variable should be sourced from.
   for _, upvalueName in ipairs(proto.upvalues) do
-    local upvalueType = self:getVariableType(upvalueName, true)
+    local upvalueType, localRegister = self:resolveVariable(upvalueName, true)
 
     -- NOTE: The `B` operand is always 0 in these pseudo instructions,
     --       as the upvalue index is determined by the order in which
     --       these instructions appear after the CLOSURE instruction.
     if upvalueType == "Local" then
       -- OP_MOVE [A, B]    R(A) := R(B)
-      self:emitInstruction(
-        "MOVE",
-        0,
-        self:getLocalRegister(upvalueName)
-      )
+      self:emitInstruction("MOVE", 0, localRegister)
     elseif upvalueType == "Upvalue" then
       -- OP_GETUPVAL [A, B]    R(A) := UpValue[B]
       self:emitInstruction(
