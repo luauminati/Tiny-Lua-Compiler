@@ -638,6 +638,181 @@ return function(suite)
       )
     end)
 
+    suite:describe("Edge cases", function()
+      suite:it("gives each numeric for iteration its own variable", function()
+        suite:assertMatchesLua([[
+          local functions = {}
+          for i = 1, 3 do
+            functions[i] = function() return i end
+          end
+          return functions[1](), functions[2](), functions[3]()
+        ]])
+      end)
+
+      suite:it("gives each generic for iteration its own variables", function()
+        suite:assertMatchesLua([[
+          local functions = {}
+          for index, value in ipairs({ "a", "b", "c" }) do
+            functions[index] = function() return index .. value end
+          end
+          return functions[1](), functions[2](), functions[3]()
+        ]])
+      end)
+
+      suite:it("closes captured loop locals when breaking out", function()
+        suite:assertMatchesLua([[
+          local functions = {}
+          for i = 1, 10 do
+            local double = i * 2
+            functions[i] = function() return double end
+            if i == 2 then break end
+          end
+
+          local index = 0
+          repeat
+            index = index + 1
+            local captured = index
+            functions[#functions + 1] = function() return captured end
+            if index == 2 then break end
+          until false
+
+          return functions[1](), functions[2](), functions[3](), functions[4]()
+        ]])
+      end)
+
+      suite:it("uses the last of duplicate parameter names", function()
+        suite:assertMatchesLua([[
+          local function pick(x, x) return x end
+          return pick(1, 2)
+        ]])
+      end)
+
+      suite:it("evaluates table fields in source order", function()
+        suite:assertMatchesLua([[
+          local log = {}
+          local function record(value)
+            log[#log + 1] = value
+            return value
+          end
+
+          local t = {
+            record(1), a = record(2), record(3), [record(4)] = record(5)
+          }
+          return table.concat(log, ","), t[1], t[2], t.a, t[4]
+        ]])
+      end)
+
+      suite:it("handles tables around the SETLIST page size", function()
+        for _, count in ipairs({ 49, 50, 51, 100, 257 }) do
+          local values = {}
+          for index = 1, count do
+            values[index] = tostring(index * 3)
+          end
+
+          suite:assertMatchesLua(
+            "local function three() return 'x', 'y', 'z' end\n"
+              .. "local t = { "
+              .. table.concat(values, ", ")
+              .. ", key = 'value', three() }\n"
+              .. "return #t, t[1], t["
+              .. count
+              .. "], t.key, t[#t]"
+          )
+        end
+      end)
+
+      suite:it("returns nothing from a function with a full frame", function()
+        suite:assertMatchesLua([[
+          local function noValues(...)
+            local a, b, c = 1, 2, 3
+            return
+          end
+          local a, b = 1, 2
+          return select("#", noValues())
+        ]])
+      end)
+
+      suite:it("discards extra values without leaking registers", function()
+        suite:assertMatchesLua(
+          "local x\n"
+            .. string.rep("x = 7, ...\n", 300)
+            .. string.rep("x = 7, (function() end)()\n", 300)
+            .. "return x"
+        )
+      end)
+
+      suite:it("adjusts extra generic for loop expressions", function()
+        suite:assertMatchesLua([[
+          local function extra() return "unused", "values" end
+          local keys = {}
+          for key in next, { answer = 42 }, nil, extra() do
+            keys[#keys + 1] = key
+          end
+          return keys[1], #keys
+        ]])
+      end)
+
+      suite:it("follows Lua 5.1 numeric for loop rules", function()
+        suite:assertMatchesLua([[
+          local zeroStepCount = 0
+          for i = 1, 3, 0 do
+            zeroStepCount = zeroStepCount + 1
+          end
+
+          local sum, loopVariableType = 0, nil
+          for i = "1", "3", "1" do
+            sum = sum + i
+            loopVariableType = type(i)
+          end
+
+          return zeroStepCount, sum, loopVariableType
+        ]])
+      end)
+
+      suite:it("evaluates a method call receiver only once", function()
+        suite:assertMatchesLua([[
+          local calls = 0
+          local object = { get = function(self, value) return value end }
+          local function getObject()
+            calls = calls + 1
+            return object
+          end
+          return getObject():get(5), calls
+        ]])
+      end)
+
+      suite:it("returns the right number of varargs", function()
+        suite:assertMatchesLua([[
+          local function three(...)
+            local a, b, c = ...
+            return a, b, c, select("#", ...)
+          end
+          return three(1), three(1, 2, 3, 4)
+        ]])
+      end)
+
+      suite:itIf(
+        suite.HAS_FULL_GC,
+        "releases values captured by finished calls",
+        function()
+          suite:assertMatchesLua([[
+            local weak = setmetatable({}, { __mode = "k" })
+            local function makeGetter()
+              local notCaptured = {}
+              weak[notCaptured] = true
+              local captured = 42
+              return function() return captured end
+            end
+            local getter = makeGetter()
+            collectgarbage()
+            collectgarbage()
+            return next(weak) == nil, getter()
+          ]])
+        end,
+        "requires a full garbage collector (collectgarbage)"
+      )
+    end)
+
     suite:describe("Compile-time errors", function()
       suite:it("errors on break outside a loop", function()
         suite:assertError(function()
@@ -660,6 +835,12 @@ return function(suite)
           tlc.compileToProto("for i = 1 do return i end")
         end, "Expected ',', but found 'do'")
       end)
+
+      suite:it("errors on varargs outside a vararg function", function()
+        suite:assertError(function()
+          tlc.compileToProto("local function f() return ... end")
+        end, "cannot use '%.%.%.' outside a vararg function")
+      end)
     end)
 
     suite:describe("Integration", function()
@@ -675,34 +856,39 @@ return function(suite)
         ]])
       end)
 
-      suite:it("self-compiles and executes the result", function()
-        local testCode = [==[
-          local tlc = suite:compileAndRun(io.open("tlc.lua"):read("*a"))
+      suite:itIf(
+        suite.HAS_IO,
+        "self-compiles and executes the result",
+        function()
+          local testCode = [==[
+            local tlc = suite:compileAndRun(io.open("tlc.lua"):read("*a"))
 
-          local code = [[
-            local val1 = 2 * 10 + (function() return 2 * 9e2 end)()
-            local sum = 0
-            for i = 1, val1 do
-              sum = sum + i
-              if i % 10 == 0 then
-                sum = sum - 5.1
-              elseif i % 5 == 0 then
-                sum = sum + 0xFF
+            local code = [[
+              local val1 = 2 * 10 + (function() return 2 * 9e2 end)()
+              local sum = 0
+              for i = 1, val1 do
+                sum = sum + i
+                if i % 10 == 0 then
+                  sum = sum - 5.1
+                elseif i % 5 == 0 then
+                  sum = sum + 0xFF
+                end
+                if i == 15 then
+                  break
+                end
               end
-              if i == 15 then
-                break
-              end
-            end
-            return sum
-          ]]
+              return sum
+            ]]
 
-          return tlc.run(code)
-        ]==]
+            return tlc.run(code)
+          ]==]
 
-        _G.suite = suite
-        suite:assertEqual(624.9, suite:compileAndRun(testCode))
-        _G.suite = nil
-      end)
+          _G.suite = suite
+          suite:assertEqual(624.9, suite:compileAndRun(testCode))
+          _G.suite = nil
+        end,
+        "requires the io library to read tlc.lua"
+      )
     end)
   end)
 end
