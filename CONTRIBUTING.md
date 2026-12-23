@@ -35,7 +35,6 @@ If a change improves performance but hurts clarity, explain the tradeoff in the 
 - Improve comments and docs.
 - Improve error messages.
 - Optimize hot paths without changing semantics.
-- Add benchmarks or benchmark coverage.
 
 ---
 
@@ -51,11 +50,8 @@ If a change improves performance but hurts clarity, explain the tradeoff in the 
 lua5.1 tests/test.lua
 ```
 
-### Run benchmarks
-
-```bash
-lua5.1 benchmarks/benchmark.lua
-```
+On Lua 5.1, every test case runs both as TLC's bytecode in the standard Lua VM
+and in TLC's own VM. On other Lua versions, only TLC's VM is tested.
 
 ---
 
@@ -95,6 +91,8 @@ lua5.1 benchmarks/benchmark.lua
 The file is formatted by hand with intentional alignment and spacing. An
 auto-formatted diff will be rejected even if the logic is correct.
 
+The `.stylua.toml` file is only meant for the test files in `tests/`.
+
 - Match existing style in `tlc.lua` exactly - indentation, spacing, alignment.
 - Prefer explicit, descriptive names over short or cryptic ones.
   - Good: `conditionRegister`, `loopStartPC`
@@ -128,8 +126,9 @@ TLC comments are part of the product - they are what makes the codebase educatio
 
 For behavior changes, include at least one of:
 
-- A new case in `tests/test.lua`.
-- A focused test file if needed.
+- A new case in the matching file under `tests/` (e.g.,
+  `tests/language/semantics.lua` for language behavior).
+- A focused test file if needed (registered in `tests/test.lua`).
 - A reduced reproducer in the PR description.
 
 Suggested regression areas:

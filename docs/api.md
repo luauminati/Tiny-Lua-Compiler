@@ -6,9 +6,12 @@ TLC provides two levels of API access: high-level functions that handle the full
 
 These functions take Lua source code as a string and handle everything internally.
 
-### `tlc.run(code)`
+### `tlc.run(code, env?, ...)`
 
 Compiles and executes Lua code in one step. Returns whatever the code returns.
+
+- `env` is the table used for global variables (defaults to `_G`).
+- Any extra arguments are passed to the code, which can read them with `...`.
 
 ```lua
 local tlc = require("tlc")
@@ -22,6 +25,8 @@ print(result) -- 4
 ### `tlc.compile(code)`
 
 Compiles Lua source code to a Lua 5.1 bytecode string. The output is binary-compatible with `luac` and can be loaded with `loadstring` or saved to a `.luac` file.
+
+The bytecode is little-endian, and its `size_t` size matches the Lua 5.1 that runs TLC (4 bytes on 32-bit builds, 8 bytes on 64-bit builds), so the same Lua can load it. When TLC runs on another Lua version, it assumes a 64-bit Lua 5.1.
 
 ```lua
 local bytecode = tlc.compile("print('test')")
@@ -39,7 +44,8 @@ Compiles Lua source code to a function prototype table (TLC's internal represent
 ```lua
 local proto = tlc.compileToProto("return 2 + 2")
 
--- proto.code:         list of bytecode instructions
+-- proto.code:         list of instructions, e.g. { opname = "ADD", a = 0, b = -1, c = -2 }
+--                     (negative operands are constant indices: -1 is the first constant)
 -- proto.constants:    constant pool (numbers, strings)
 -- proto.maxStackSize: register count needed
 -- proto.numParams:    number of parameters
@@ -72,17 +78,17 @@ local ast = tlc.parse("local x = 42")
 
 ### `tlc.tokenize(code)`
 
-Tokenizes Lua source code and returns a list of token tables. Each token has a `kind` field, an optional `value` field, and an optional `raw` field (for numbers).
+Tokenizes Lua source code and returns a list of token tables. Each token has a `kind` field, a `line` field (the line it starts on), an optional `value` field, and an optional `raw` field (for numbers).
 
 ```lua
 local tokens = tlc.tokenize("local x = 42")
 -- Returns:
 -- {
---   {kind = "Keyword",    value = "local"},
---   {kind = "Identifier", value = "x"},
---   {kind = "Equals"},
---   {kind = "Number",     value = 42, raw = "42"},
---   {kind = "EOF"}
+--   {kind = "Keyword",    value = "local", line = 1},
+--   {kind = "Identifier", value = "x",     line = 1},
+--   {kind = "Equals",                      line = 1},
+--   {kind = "Number",     value = 42, raw = "42", line = 1},
+--   {kind = "EOF",                         line = 1}
 -- }
 ```
 
@@ -119,9 +125,9 @@ local proto    = tlc.compileToProto("print('hi')")
 local bytecode = tlc.emit(proto)
 ```
 
-### `tlc.execute(proto)`
+### `tlc.execute(proto, env?, ...)`
 
-Executes a function prototype in TLC's virtual machine. Returns whatever the prototype returns.
+Executes a function prototype in TLC's virtual machine. Returns whatever the prototype returns. `env` and the extra arguments work the same way as in `tlc.run`.
 
 ```lua
 local proto  = tlc.compileToProto("return 42")
@@ -149,10 +155,10 @@ local generator = tlc.CodeGenerator.new(ast)
 local proto     = generator:generate()
 
 -- Emit bytecode
-local emitter  = tlc.BytecodeEmitter.emit(proto)
+local bytecode = tlc.BytecodeEmitter.emit(proto)
 
 -- Run the prototype in TLC's VM
-local vm = tlc.VirtualMachine.execute(proto)
+local result = tlc.VirtualMachine.execute(proto)
 ```
 
 ## Full Pipeline Example

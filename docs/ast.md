@@ -121,11 +121,11 @@ A function or method call.
   kind         = "FunctionCall",
   callee       = <node>,
   arguments    = <list_of_nodes>,
-  isMethodCall = <boolean>?   -- nil by default, true for obj:method() syntax 
+  isMethodCall = <boolean>    -- false by default, true for obj:method() syntax
 }
 ```
 
-When `isMethodCall` is true, `callee` is an `IndexExpression` where the method name is the index, and the object is implicitly passed as the first argument by the VM.
+When `isMethodCall` is true, `callee` is an `IndexExpression` where the method name is the index. The code generator compiles it with the `SELF` instruction, which evaluates the object once and passes it as the first argument.
 
 ### IndexExpression
 
@@ -210,6 +210,8 @@ An expression wrapped in parentheses. This is **not** purely cosmetic -- in Lua,
 
 Each lvalue is either an `Identifier` or `IndexExpression` node.
 
+Non-local function declarations are desugared into assignments. For example, `function a.b:c(x) ... end` becomes the same AST as `a.b.c = function(self, x) ... end`: the method name becomes an `IndexExpression`, and `self` is added as the first parameter.
+
 ```lua
 {
   kind        = "AssignmentStatement",
@@ -275,7 +277,7 @@ A single `if` or `elseif` branch.
 }
 ```
 
-Note: In Lua, locals declared inside the repeat block are visible in the `until` condition. The parser handles this scoping correctly.
+Note: In Lua, locals declared inside the repeat block are visible in the `until` condition. The parser doesn't track scopes at all; the code generator compiles the body and the condition in the same scope.
 
 ### ForNumericStatement
 
