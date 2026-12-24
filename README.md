@@ -6,17 +6,14 @@
 
 _Inspired by [Jamie Kyle's The Super Tiny Compiler](https://github.com/jamiebuilds/the-super-tiny-compiler)_
 
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Lua](https://img.shields.io/badge/Lua-5.1--5.5-blue)
-
 </div>
 
 **Tiny Lua Compiler** (TLC) is a complete Lua 5.1 compiler written in pure Lua.
 It tokenizes source code, builds an AST (Abstract Syntax Tree), lowers it into
 Lua 5.1 function prototypes, emits real PUC Lua 5.1 bytecode, and executes
 those prototypes in its own register-based VM. The whole core lives in
-[tlc.lua](tlc.lua), and the file itself is only 4,700 lines long, or about
-3,000 with the educational comments removed.
+[tlc.lua](tlc.lua), and the file itself is about 5,100 lines long, or about
+2,500 with the educational comments and blank lines removed.
 
 Most compiler learning material falls into one of two buckets: on one side are
 toy compilers that are easy to finish but skip the parts that make real
@@ -118,26 +115,38 @@ TLC covers a large enough slice of Lua 5.1 to feel real:
 - Long strings, string escapes, hex numbers, scientific notation
 - Correct PUC Lua 5.1 bytecode emission - bytecode loads in the standard VM
 
-What it deliberately leaves out is just as important. TLC does not
-implement any optimizations, also it does not emit debug information, meaning the
-table that maps each instruction to a source line; without it, error messages
-show no line numbers, but the bytecode is otherwise correct.
+What it deliberately leaves out is just as important. TLC does not implement
+any optimizations, and it does not emit debug information, meaning the table
+that maps each instruction to a source line. Syntax errors still point to the
+right line, but runtime errors in compiled code show no line numbers. The
+bytecode is otherwise correct.
 
-The biggest omissions are in the VM, one of them being metamethod dispatch.
-Write `a + b` when `a` is a table, and standard Lua will check for the `__add`
-metamethod. TLC's VM skips that entirely and lets the native Lua runtime
-handle it instead. That removes a real feature, but it keeps the VM from
-becoming an object system. Additionally, TLC's VM doesn't have a garbage
-collector (GC); it relies on the host's GC to collect garbage instead.
+The biggest shortcuts are in the VM. It doesn't implement metamethod dispatch
+itself: `a + b` is executed with the host Lua's own `+`, so when `a` is a
+table, the host is the one that finds and calls `__add`. Metamethods work, but
+the VM doesn't contain the code that makes them work, which keeps it from
+becoming an object system. In the same way, TLC's VM doesn't have a garbage
+collector (GC); it relies on the host's GC instead.
 
-These tradeoffs are deliberate. TLC is trying to be a real compiler you can actually
-finish reading.
+A few other things are worth knowing:
+
+- TLC's VM uses the host's numbers. On Lua 5.3 and newer, numbers can be
+  integers or floats, so e.g. `tostring(10 / 2)` gives `"5.0"` there.
+- Functions created by TLC's VM are ordinary host functions, so `setfenv` and
+  `getfenv` don't see their environment. Lua 5.1's implicit `arg` table in
+  vararg functions (a Lua 5.0 compatibility feature) isn't supported either.
+- The emitted bytecode is little-endian and uses the host's `size_t` size (or
+  64-bit, when TLC itself isn't running on Lua 5.1).
+
+These tradeoffs are deliberate. TLC is trying to be a real compiler you can
+actually finish reading.
 
 ## Correctness
 
-The test suite compiles each case with both TLC and standard Lua, then compares
+The test suite runs each case with both TLC and standard Lua, then compares
 the results side by side. No hand-written expectations: if TLC produces
-different output, the test fails.
+different output, the test fails. On Lua 5.1, every case runs twice: once as
+TLC's bytecode in the standard Lua VM, and once in TLC's own VM.
 
 This catches the mistakes educational compilers usually get away with: wrong
 operator precedence, broken closure semantics, multi-return adjustment errors,
@@ -182,7 +191,8 @@ behavior, and Lua version.
 - [FiOne](https://github.com/Rerumu/FiOne) - a Lua-in-Lua VM, more complete than TLC's but less focused on readability
 - [Ravi's Lua 5.3 bytecode reference](https://the-ravi-programming-language.readthedocs.io/en/latest/lua_bytecode_reference.html#) - was extremely useful for understanding Lua internals. Some opcode descriptions are taken from there.
 - [Lua 5.1 source](https://www.lua.org/source/5.1/) - the reference implementation; `llex.c`, `lparser.c`, and `lvm.c` are the most relevant files
-- A No-Frills Introduction to Lua 5.1 VM Instructions - great reference for the Lua 5.1 internals.
+- _A No-Frills Introduction to Lua 5.1 VM Instructions_ by Kein-Hong Man - great reference for the Lua 5.1 internals.
+- [The Implementation of Lua 5.0](https://www.lua.org/doc/jucs05.pdf) - the paper that introduced Lua's register-based VM, upvalues, and much of the design TLC follows.
 
 ## License
 
