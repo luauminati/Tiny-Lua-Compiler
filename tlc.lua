@@ -1,7 +1,7 @@
 --------------------------------------------------------------------------------
 -- TINY LUA COMPILER (TLC)
 --------------------------------------------------------------------------------
--- URL:     https://github.com/bytexenon/tiny-lua-compiler
+-- URL:     https://github.com/luauminati/tiny-lua-compiler
 -- License: MIT (free to use and modify, attribution appreciated)
 -- Version: 1.0.1
 --------------------------------------------------------------------------------
@@ -3355,7 +3355,7 @@ function CodeGenerator:ForNumericStatement(node)
     -- We don't emit any code to set it, because FORLOOP copies R(A) into R(A+3)
     -- before every iteration. As it's only a copy, the user can modify it
     -- without affecting the loop itself.
-    -- See: https://github.com/bytexenon/Tiny-Lua-Compiler/issues/11
+    -- See: https://github.com/luauminati/Tiny-Lua-Compiler/issues/11
     --
     -- Just like in `ForGenericStatement`, the loop variable and the body are
     -- in an inner scope, so closures capture a different variable on every

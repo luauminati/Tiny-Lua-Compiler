@@ -1,6 +1,6 @@
 <div align="center">
 
-![Tiny Lua Compiler (TLC)](https://github.com/bytexenon/Tiny-Lua-Compiler/assets/125568681/41cf5285-e31d-4b27-a8a8-ee83a7300f1f)
+![Tiny Lua Compiler (TLC)](https://github.com/luauminati/Tiny-Lua-Compiler/assets/125568681/41cf5285-e31d-4b27-a8a8-ee83a7300f1f)
 
 **An educational Lua 5.1 compiler and virtual machine in one Lua file**
 
@@ -51,7 +51,7 @@ process.
 ## Try it
 
 ```bash
-git clone https://github.com/bytexenon/Tiny-Lua-Compiler.git
+git clone https://github.com/luauminati/Tiny-Lua-Compiler.git
 cd Tiny-Lua-Compiler
 
 # Run the code inside TLC's own VM.
