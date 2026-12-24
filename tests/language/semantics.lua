@@ -741,11 +741,13 @@ return function(suite)
         )
       end)
 
+      -- Lua 5.4 added a fourth value to generic for loops (the closing value),
+      -- so we set it to nil, and only the values after it are extra.
       suite:it("adjusts extra generic for loop expressions", function()
         suite:assertMatchesLua([[
           local function extra() return "unused", "values" end
           local keys = {}
-          for key in next, { answer = 42 }, nil, extra() do
+          for key in next, { answer = 42 }, nil, nil, extra() do
             keys[#keys + 1] = key
           end
           return keys[1], #keys
