@@ -752,8 +752,10 @@ return function(suite)
         ]])
       end)
 
+      -- Lua 5.4 made both a step of 0 and string bounds an error, so we can't
+      -- compare against the host here. We use the results of Lua 5.1 instead.
       suite:it("follows Lua 5.1 numeric for loop rules", function()
-        suite:assertMatchesLua([[
+        local code = [[
           local zeroStepCount = 0
           for i = 1, 3, 0 do
             zeroStepCount = zeroStepCount + 1
@@ -766,7 +768,11 @@ return function(suite)
           end
 
           return zeroStepCount, sum, loopVariableType
-        ]])
+        ]]
+        local expected = { 0, 6, "number" }
+
+        suite:assertDeepEqual(expected, { suite:compileAndRun(code) })
+        suite:assertDeepEqual(expected, { tlc.run(code) })
       end)
 
       suite:it("evaluates a method call receiver only once", function()
